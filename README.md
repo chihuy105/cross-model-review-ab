@@ -1,9 +1,27 @@
 # Cross-Model Plan Review A/B Kit
 
-This repository tests whether an out-of-family plan reviewer (`neon`, agy `gemini-4-neon-high` at high effort) catches flaws that an in-family Claude Opus reviewer (`opus`, `claude --agent PlanAgent` at high effort) misses inside the AutoAgent planning workflow.
-On a synthetic TypeScript refunds repository (`fixture/`, "orderdesk") with 7 planted bugs and 7 decoys, both reviewers hit 47-48/48 on the first 6 replay bugs, while `neon` outperformed `opus` on severity calibration (v4), avoided flagging a decoy question (8/8 in `opus`), and caught a lock-deadlock bug (bug 7) 8/8 times vs 0/8 hits (6 partial, 2 miss) in `opus` in v7 replay.
-In v8 fixed-plan full runs (4 pairs with a medium-effort Claude Opus 5.5 planner handed the flawed v7 plan), `neon` named the deadlock 4/4 times vs 0/4 in `opus`, yet 3/4 `neon` builds still shipped the deadlock (vs 4/4 in `opus`), leaving the pre-registered shipped-code separation rule `no` (gap 1, threshold 3).
-Start with [REPORT.md](REPORT.md) for the full findings and [harness/README.md](harness/README.md) to install the scrubbed harness and re-run the experiment.
+## Results at a glance
+
+Two setups of the same AI coding workflow (AutoAgent) were compared.
+The only intended difference is who reviews the plan before it is built: a model from another family (agy, Gemini Neon) or a model from the same family as the planner (Claude Opus).
+
+| Round | What was measured | Runs per arm | Cross-family reviewer (agy Neon) | Same-family reviewer (Claude Opus) | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| v3 replay | Planted bugs named in the review (6 bugs) | 8 | 48 of 48 | 47 of 48 | Same - the test was too easy |
+| v4 replay | Severity given to bugs 2 and 4 | 8 | Critical in 8 of 8 | Mostly high (bug 2: 6 high, 2 critical; bug 4: 7 high, 1 medium) | agy rates the serious bugs higher |
+| full-v4 full runs | Hidden tests passing after the build | 3 | All pass | All pass | Same |
+| v5-v6 full runs | Lock deadlock (bug 7) avoided or caught | 2 | 2 of 2 (one reviewer catch, one planner avoidance) | 1 of 2 | Too few runs to decide |
+| v7 replay | Reviewer named the lock deadlock | 8 | 8 of 8 | 0 of 8 (6 partial) | Clear difference |
+| v8 fixed-plan full runs | Reviewer named the lock deadlock | 4 | 4 of 4 | 0 of 4 (2 partial) | Clear difference |
+| v8 fixed-plan full runs | Deadlock still in the shipped code | 4 | 3 of 4 | 4 of 4 | No difference shown |
+
+Cost and noise: an agy review took 4.2 minutes against 1.6 for Claude (v7 replay), and a full run about 9.5 minutes against 6 (v8).
+In v7, agy averaged 0.8 noise findings (style, naming, test-count, or generic advice with no concrete failure) per review, Claude 0.
+
+**Bottom line:** the cross-family reviewer catches the hard bug far more often, but in this workflow the planner turned that catch into a real fix in only 1 of 4 runs, so the shipped code ended up almost the same.
+Samples are small and the grader is from the agy model family; see [REPORT.md](REPORT.md) for the method, the separation rules fixed before each round, and every limit.
+
+See the table above for the headline results on the synthetic TypeScript `orderdesk` repository (`fixture/`), [REPORT.md](REPORT.md) for the full write-up, and [harness/README.md](harness/README.md) to install the scrubbed harness and repeat the experiment.
 
 ## Quick start
 
