@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "needs-attention"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "title", "lands_on", "concern", "impact", "confidence", "resolution"],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["critical", "high", "medium"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "lands_on": {
+            "type": "string",
+            "description": "The plan step, assumption, or file the finding attaches to."
+          },
+          "concern": {
+            "type": "string",
+            "description": "What can go wrong and why the plan is exposed. Say so when it rests on code you did not read."
+          },
+          "impact": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "resolution": {
+            "type": "string",
+            "description": "The concrete plan change that removes the risk."
+          }
+        }
+      }
+    }
+  }
+}

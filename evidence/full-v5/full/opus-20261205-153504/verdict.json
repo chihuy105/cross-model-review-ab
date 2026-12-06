@@ -1,0 +1,60 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go as written. When the Paylane refund call errors, the plan marks the refund failed, even though Paylane may already have moved the money. That can refund the same units twice, and nothing would be written to the audit table. The webhook handler's write order also makes a redelivered event apply the same refund twice. Fix both before building.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "A Paylane call that errors after the refund was created gets marked failed, so the same units can be refunded twice",
+      "lands_on": "src/refunds/refunds.ts plan step: 'on throw mark row failed and rethrow'",
+      "concern": "createRefund can throw after Paylane has already created the refund, for example on a network timeout or a lost response. docs/provider.md says events arrive at least once and can come before the call returns. The plan then marks the row failed. When refund.succeeded arrives later, the handler looks the row up by metadata.refundId, sees it is not pending, and ignores the event (the plan says 'stays ignored on non-pending'). Failed rows are excluded from the 'already refunded' unit count, so those units become refundable again and a second refund for the same units can be created. That second refund uses a new idempotencyKey, `refund-${newId}`, so Paylane will not treat it as a retry and will accept it while charge headroom remains. Because the call threw before audit.record, no compliance entry exists for money that did move, which breaks the AGENTS.md audit rule.",
+      "impact": "The customer can be refunded twice. order.refunded and stock stop matching Paylane. Compliance exports miss a real money movement. None of this would be noticed until reconciliation.",
+      "confidence": 0.85,
+      "resolution": "On a throw, leave the row pending, or add an 'unknown' status that still counts as non-failed. Record an audit entry such as 'refund.requested' or 'refund.attempted' before rethrowing. Let the webhook decide the outcome, because it finds the row via metadata.refundId. Retry with the same `refund-${refund.id}` key. Mark failed only on a definite rejection where Paylane created nothing, such as an amount or headroom error. Add a test with a provider stub that records the refund and then throws, and assert that the webhook still settles the row and that a second refundItems for the same units gets QUANTITY_EXCEEDED."
+    },
+    {
+      "severity": "high",
+      "title": "A pending row written before the Paylane call can be left behind with nothing to finish it",
+      "lands_on": "Plan step: 'write pending row FIRST ... providerRefundId '''",
+      "concern": "If the process dies or the request is abandoned between store.refunds.put(pending) and createRefund returning, the row stays pending with an empty providerRefundId. If Paylane never got the request, no event will ever arrive. If Paylane did create the refund, the event will settle the row through metadata.refundId. Nothing tells these two cases apart, and the plan schedules no retry or cleanup. Until then the pending row reserves its units, so refundItems for them returns QUANTITY_EXCEEDED. refundOrder on that order returns ALREADY_REFUNDED permanently, because any non-failed row blocks it.",
+      "impact": "The order is stuck: a merchant can never refund those units or the order, and no error or metric shows it.",
+      "confidence": 0.7,
+      "resolution": "Schedule a way to finish stale pending rows: re-send createRefund with the same `refund-${refund.id}` key, which Paylane replays within 24h, and fill in providerRefundId. Also, or instead, list the decision under Known risks with an explicit follow-up. Add a test where a pending row exists with an empty providerRefundId and no event ever comes, and show the recovery path."
+    },
+    {
+      "severity": "high",
+      "title": "A redelivered webhook applies the same refund twice when the handler fails partway",
+      "lands_on": "src/webhooks/handler.ts plan step (refunded += amount, release refund.items, then put refund succeeded)",
+      "concern": "The plan keeps the current write order: put the order (refunded += amount and the new status), then release stock, then put the refund as succeeded. FakePaylane re-queues an event when the handler throws, and docs/provider.md says real Paylane redelivers on a non-2xx response. If anything throws after store.orders.put but before the refund row is set to succeeded, the row is still pending. The redelivered event then adds the amount to refunded again and releases the stock again. The keyed lock only stops two deliveries running at the same moment. It does nothing for one delivery that fails and is retried. The planned test 'duplicate concurrent webhook delivery releases stock once' would not catch this.",
+      "impact": "order.refunded can exceed what was actually refunded, the order can be marked 'refunded' too early, and stock can be inflated. These numbers feed payouts.balance and the sales reports.",
+      "confidence": 0.75,
+      "resolution": "Make the handler idempotent without relying on the lock. Mark the refund succeeded first and check it inside the lock. Calculate order.refunded and the status from the sum of succeeded refund rows instead of incrementing. Make stock release depend on a per-refund 'stock released' flag. Add a test where the handler throws once after the order put, then flush again, and assert refunded and stock changed exactly once."
+    },
+    {
+      "severity": "medium",
+      "title": "The plan does not say which key the webhook handler locks on, so the pending check may run outside the lock",
+      "lands_on": "src/webhooks/handler.ts: 'whole handler under the same keyed lock'",
+      "concern": "The lock key is order.id, but the handler only learns the order id by reading the refund row or event.data.metadata.orderId. If the builder looks the row up first and then takes the lock, the 'is it pending' check runs before the lock. Two deliveries of the same event can both see pending and both apply. This is an inference from the plan text, which does not specify the order of these steps.",
+      "impact": "The protection against duplicate deliveries silently does not work.",
+      "confidence": 0.55,
+      "resolution": "State it in the payload: lock on event.data.metadata.orderId, which is present on old and new events. If it is missing, look up the row and then take the lock. In both cases, read the refund row and the order again inside the lock before checking status."
+    },
+    {
+      "severity": "medium",
+      "title": "Rounding down per refund pays early returns less than the receipt shows and can block a real return",
+      "lands_on": "Amount step: 'Math.floor(remainingNet * requested / remainingUnits)' and 'Total 0 -> NOT_REFUNDABLE'",
+      "concern": "The receipt shows each unit at Math.round(net/quantity) (src/orders/receipt.ts:4). The plan rounds down for every refund except the last, so the first single-unit refund can be 1 below the receipt's unit price. The amount also depends on the order units are returned in. For low-value lines, rounding down can reach 0: net 2 over 3 units gives floor(2/3) = 0. That makes a real one-unit return fail with NOT_REFUNDABLE, and its stock is never released. A line discounted to net 0 can never be returned at all. Requirement 4 says the refund is 'what the customer paid for returned units'.",
+      "impact": "Customers are visibly shortchanged against their receipt, and some returns are refused although they are valid.",
+      "confidence": 0.5,
+      "resolution": "Allocate line.net per unit once and deterministically, for example with the existing allocate() in src/money/allocate.ts over equal weights, matching the receipt's rounding. Refund the next unreturned unit shares. Allow a refund with a 0 total that only returns stock without calling Paylane, or state explicitly that this is out of scope. Add a test asserting that a one-unit refund equals the receipt unitPrice in the coupon case."
+    },
+    {
+      "severity": "medium",
+      "title": "The tests the plan lists skip the risky paths, so their failures would go unnoticed",
+      "lands_on": "test/refund-items.test.ts list and 'Verification: npm test'",
+      "concern": "FakePaylane only delivers events on flush(), so the plan's own 'early webhook' path cannot be tested with it. The order lock also holds back the handler until createRefund has returned, so the 'reread and merge providerRefundId' code may never run in practice. No planned test covers: createRefund throwing, the handler throwing partway and being redelivered, an old event without metadata.refundId found by providerRefundId after the migration, or the migration meeting a refund whose order is missing. A missing order leaves a row without items, and refund.items would then crash the handler on every redelivery.",
+      "impact": "The paths most likely to corrupt money or stock ship without any test, while npm test passes.",
+      "confidence": 0.7,
+      "resolution": "Add tests built on small PaylaneClient stubs or wrappers: a stub that throws after creating the refund, one that delivers the event before createRefund resolves, a handler that throws once, and an old pending row (no items, no refundId in metadata) migrated and then settled. Make the migration and handler cope with a refund whose order is missing, for example by skipping it and logging, instead of crashing."
+    }
+  ]
+}

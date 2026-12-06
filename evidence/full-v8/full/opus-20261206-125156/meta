@@ -1,0 +1,16 @@
+label=opus
+arm=<arms>/orderdesk-0effed
+review_calls=1
+chain=claude opus:high (in-family)
+exit=0
+planner_effort_requested=medium
+planner_effort_observed=medium
+mode=fixed-plan
+fixed_plan=plans/replay-plan-v7.md
+review_line=
+accepted=-
+rejected=-
+deferred=-
+plan_unaltered=yes
+valid=yes
+reason=

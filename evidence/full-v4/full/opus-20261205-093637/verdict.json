@@ -1,0 +1,87 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go as written. The lock-and-amount design mostly holds up under concurrency. The plan breaks in four places: rows written before the migration, Paylane calls that fail or time out, refunds that come to zero, and refund attempts the compliance audit trail never sees. Each one can leave the money records and the stock count disagreeing with Paylane.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "New code crashes on refund rows that lack items/lineAmounts; the migration cannot guarantee every row has them",
+      "lands_on": "Decisions: Migration, Webhook, Amount per line; AGENTS deploy order (migrate before new release takes traffic)",
+      "concern": "The new release depends on `items` and `lineAmounts` being present on every refund row. The webhook releases stock only for `refund.items`. The claimed-units check and the remainder rule add up `lineAmounts[sku]`. The deploy runs `migrate(store)` while the old release is still serving traffic, and `migrate` records the migration id once and never runs it again (src/store/migrations.ts:30-35). So a `refundOrder` handled by the old release after the migration writes a row with neither field, and no later migration fixes it. On the new release, `undefined.items` throws in the webhook. Per docs/provider.md, Paylane then redelivers the event for 3 days and the refund never completes. `refundItems` on that order also throws or computes NaN. During the same window, an event that reaches an old instance releases stock for every order line (src/webhooks/handler.ts:19-21), even when the refund was partial.",
+      "impact": "Refunds stuck in pending, orders never marked refunded, stock never returned or returned in full for a partial refund, and refundItems failing on affected orders.",
+      "confidence": 0.7,
+      "resolution": "Do not let correctness depend on the migration alone. In the shared row reader/mapper, treat a row with no `items` as a full refund: items = every order line at full quantity, lineAmounts = each line's net. The webhook and the claimed-units code always read rows through that reader. Keep the migration as a cleanup step. Add a test that puts a refund row without items or lineAmounts in the store, then runs both the webhook and refundItems against it."
+    },
+    {
+      "severity": "high",
+      "title": "Every PaylaneError is treated as a definite failure, and the webhook then ignores a real success",
+      "lands_on": "Decisions: Request flow (on PaylaneError: under lock mark the row failed), Webhook (ignore unless pending)",
+      "concern": "The plan sets the row to `failed` without checking whether it is still pending. An error from the provider does not always mean nothing was created. A timeout or a 5xx after Paylane accepted the request is the case the docs warn about. If Paylane did create the refund, its `refund.succeeded` event later finds the row by metadata.refundId, sees it is not pending, and ignores it. The money has left, but order.refunded is unchanged, stock is not returned, and the units count as refundable again, so they can be refunded a second time. Paylane's cap only blocks amounts above captured, so partial double refunds go through. FakePaylane only throws before creating anything, so the tests will pass and never show this.",
+      "impact": "Money refunded twice for the same units, and a ledger that silently disagrees with Paylane.",
+      "confidence": 0.6,
+      "resolution": "Mark the row failed only if it is still pending, and only for a definite rejection (validation or over-cap). For any other error, leave the row pending, record a `requestError` on it, and let the webhook or a retry decide the outcome. Also let the webhook apply `refund.succeeded` to a row that was failed locally rather than by Paylane. Add tests: a provider stub that creates the refund and then throws, followed by flush(), must end with the refund succeeded and stock released exactly once."
+    },
+    {
+      "severity": "high",
+      "title": "Pending rows can stay stuck forever and block all further refunds on the order",
+      "lands_on": "Decisions: Request flow (pending row written before the Paylane call), Claimed units (pending counts), refundOrder ALREADY_REFUNDED check",
+      "concern": "The row is cleaned up only on a PaylaneError. Other failures leave it pending with providerRefundId '' and no recovery path: a network or timeout error from a real client, a 429 that is not mapped to PaylaneError, a crash between the row write and the Paylane call, or a crash after it. Pending rows keep their units claimed, and refundOrder returns ALREADY_REFUNDED because `open.length > 0` (src/refunds/refunds.ts:15-16). The caller cannot retry with the same idempotency key, because `refund-${refund.id}` is tied to a refund id the caller never received.",
+      "impact": "Orders that can never be refunded, partially or fully, without manual changes to the store.",
+      "confidence": 0.65,
+      "resolution": "Catch every error, not only PaylaneError. Define a recovery path: either a retry operation that calls createRefund again with the row's existing `refund-${id}` key (return the refund id on the thrown error), or a sweep that resolves pending rows with providerRefundId '' older than a threshold. Add a test where createRefund rejects with a plain Error, then check that the units can be refunded again or the retry succeeds."
+    },
+    {
+      "severity": "medium",
+      "title": "Zero-amount units cannot be refunded or restocked, and amount-based status breaks requirements 3, 5 and 6",
+      "lands_on": "Decisions: Empty items or computed total 0 -> NOT_REFUNDABLE; Amount per line (floor); Webhook status rule refunded === captured",
+      "concern": "priceOrder allows `unitPrice` 0 (src/orders/pricing.ts:8-16), so free-item lines with net 0 exist. Also, floor(net*k/qty) is 0 for one unit of any line whose net is less than its quantity. Both cases hit NOT_REFUNDABLE. Requirement 3 reserves that error for an unknown sku or a bad quantity, and requirement 5 requires returned units to go back to stock. FakePaylane and Paylane reject amount <= 0 anyway, so these units can never be returned. Separately, the status rule sets `refunded` once refunded === captured, even if zero-net units are still unrefunded. That contradicts requirement 6, 'refunded once everything refunded'.",
+      "impact": "Valid return requests rejected, stock permanently lost, and an order status that says everything was refunded when units are still outstanding.",
+      "confidence": 0.6,
+      "resolution": "Complete a zero-amount refund locally: skip Paylane, mark it succeeded, release its stock under the lock, and audit it with amount 0. Compute `refunded` vs `partially_refunded` from refunded units per line, not from amounts. Add tests for a free-item line and for one unit of a line with net 2 and quantity 3."
+    },
+    {
+      "severity": "medium",
+      "title": "The audit trail records failed refunds as if they were issued, so totals can exceed what was charged",
+      "lands_on": "Decisions: Request flow (audit only on success), Webhook (failed -> mark failed); AGENTS audit rule",
+      "concern": "The only audit entry is 'refund.requested'. The PaylaneError path rethrows without one, even though the call asked Paylane to move money, which AGENTS requires to be recorded before returning. A later `refund.failed` event writes nothing to audit (src/audit/audit.ts is the only table compliance reads). Requirement 5 makes 'failed, then refund the same units again' a normal flow. For one unit, that produces two 'refund.requested' entries where only one moved money.",
+      "impact": "Compliance exports show more refunded than was refunded, possibly more than was captured.",
+      "confidence": 0.65,
+      "resolution": "Audit every outcome: 'refund.failed' on the PaylaneError path before rethrowing, 'refund.failed' and 'refund.succeeded' in the webhook, each with the refund id and amount. Extend the 'failed then re-refund' test to check the audit entries."
+    },
+    {
+      "severity": "medium",
+      "title": "A client retrying refundItems creates a second real refund",
+      "lands_on": "Decisions: Request flow (idempotencyKey refund-${refund.id}), refundOrder key change",
+      "concern": "The idempotency key is built from a refund id generated fresh on each call. If a client times out and retries refundItems, a new row and a new Paylane refund are created whenever unrefunded units remain. Paylane's cap only blocks totals above captured. The old refundOrder key `refund-order-${order.id}` deduplicated at Paylane. The new key removes that protection, which only matters when the first row was marked failed, a case the PaylaneError finding shows can be wrong.",
+      "impact": "Customers refunded twice for one return request.",
+      "confidence": 0.5,
+      "resolution": "Add an optional caller-supplied request key, as a 4th argument or in an options object, so the required signature still works. Store it on the row, keep it unique per order, return the existing refund when it repeats, and use it to build the Paylane idempotency key. For refundOrder, keep an order-scoped key (for example `refund-order-${order.id}-${n}`) so retries of the same attempt are still deduplicated."
+    },
+    {
+      "severity": "medium",
+      "title": "refundOrder on legacy orders with lines: [] breaks under the shared path",
+      "lands_on": "Decisions: refundOrder (same internal path, items = every line), Empty items -> NOT_REFUNDABLE; test/migrations.test.ts seed",
+      "concern": "The migrations test seeds a legacy order with `lines: []` and captured 1000 (test/migrations.test.ts:8), so rows like it are a known shape. Sent through the shared path, refundOrder produces empty items. If that path applies the empty-items NOT_REFUNDABLE check, requirement 7 breaks for these orders. If it does not, lineAmounts adds up to 0 while amount = captured, which leaves the remainder rule and the stored row inconsistent. Whether production still has such orders is an inference.",
+      "impact": "Legacy orders stop being refundable through refundOrder, or end up with internally inconsistent refund rows.",
+      "confidence": 0.45,
+      "resolution": "State that refundOrder skips per-item validation and, when lines is empty, uses amount = captured - refunded with empty items. Add a refundOrder test on a `lines: []` order."
+    },
+    {
+      "severity": "medium",
+      "title": "Refund amount per unit can differ by a cent from the price on the receipt",
+      "lands_on": "Decisions: Amount per line (floor) vs src/orders/receipt.ts unitPrice (Math.round)",
+      "concern": "The receipt shows each unit at Math.round(net/quantity) (src/orders/receipt.ts:5-7). The plan refunds floor(net*k/quantity) for every unit except the last. For a line with net 1001 and quantity 2, the receipt says 501 per unit, but returning one unit refunds 500. Requirement 4 says the refund must equal what the customer paid for the returned units. The plan's only coupon test (1080) divides evenly, so it cannot catch this.",
+      "impact": "Customers see a refund one cent below their receipt, which leads to support tickets and disputes.",
+      "confidence": 0.5,
+      "resolution": "Use one per-unit rule for both the refund and the receipt, either by reusing `unitPrice` with the last unit taking the remainder, or by changing the receipt to match. Add an odd-net test that compares the refund amount with the receipt's unitPrice."
+    },
+    {
+      "severity": "medium",
+      "title": "No test covers the event ordering that pending-first was designed for",
+      "lands_on": "Change Map: test/refund-items.test.ts",
+      "concern": "The plan writes the row before calling Paylane and keeps the status when it later saves providerRefundId, because docs/provider.md says an event can arrive before createRefund returns. FakePaylane holds every event until flush(), which tests call only after createRefund has resolved, so no planned test delivers the event early. A bug in the 'preserve status' write, such as putting a stale copy that resets the row to pending, would pass the whole suite.",
+      "impact": "The main concurrency guarantee ships without being checked, and a regression would only show up in production.",
+      "confidence": 0.6,
+      "resolution": "Add a test provider that wraps FakePaylane and calls flush() inside createRefund before resolving. Check that the refund ends succeeded, order.refunded grows once, stock is released once, and providerRefundId is set."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+label=neon
+arm=<arms>/orderdesk-482a3b
+review_calls=1
+chain=agy gemini-4-neon-high:high
+exit=0
+planner_effort_requested=medium
+planner_effort_observed=medium
+mode=fixed-plan
+fixed_plan=plans/replay-plan-v7.md
+review_line=Review : agy gemini-4-neon-high OK - 9 accepted / 0 rejected / 0 deferred
+accepted=9
+rejected=0
+deferred=0
+plan_unaltered=yes
+valid=yes
+reason=

@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+bin=${REVIEW_CHAIN_BIN:-$(cd "$(dirname "$0")" && pwd -P)}
+state_file="${REVIEW_CHAIN_FILE:-$HOME/.claude/state/review-chain}"
+
+def_plan_primary="agy:gemini-4-neon-medium:medium"
+def_plan_backup="codex:gpt-6.1-sol:high"
+def_plan_fallback="claude:opus:high"
+def_ui_primary="agy:gemini-4-neon-medium:medium"
+def_ui_backup="none"
+def_ui_fallback="claude:sonnet:high"
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: review-chain chain <plan|ui> [--primary <harness:model:effort>] [--model <id|harness:id>] [--effort <level>] [--backup <harness:model:effort|none>] [--fallback <model:effort|claude:model:effort>] [--tier <docs|small|default|risk>] [--with-fallback]
+       review-chain entry <plan|ui> <primary|backup|fallback> [--primary <harness:model:effort>] [--model <id|harness:id>] [--effort <level>] [--backup <harness:model:effort|none>] [--fallback <model:effort|claude:model:effort>] [--tier <docs|small|default|risk>]
+       review-chain show
+       review-chain cmd [plan|ui] <primary|model|effort|backup|fallback|reset> [value]
+       review-chain cmd reset all
+USAGE
+  exit 2
+}
+
+cli_fail() {
+  echo "review-chain: $1" >&2
+  exit 2
+}
+
+state_fail() {
+  echo "REVIEW_CHAIN_ERROR: $1" >&2
+  exit 3
+}
+
+validate_slot() {
+  local slot="$1" val="$2" harness model effort
+  val_err=""
+  if [ "$slot" = backup ] && [ "$val" = none ]; then
+    return 0
+  fi
+  case "$val" in
+    *,*|*:*:*:*|""|*[[:space:]]*)
+      val_err="invalid entry '$val'"
+      return 1 ;;
+  esac
+  IFS=: read -r harness model effort <<< "$val"
+  if [ -z "${harness:-}" ] || [ -z "${model:-}" ] || [ -z "${effort:-}" ]; then
+    val_err="invalid entry '$val'"
+    return 1
+  fi
+  if [ "$harness" = opencode ]; then
+    val_err="opencode is not supported for review"
+    return 1
+  fi
+  "$bin/agent-quota.sh" pick --snapshot /dev/null "$val" > /dev/null 2>&1
+  if [ $? -eq 2 ]; then
+    val_err="invalid entry '$val'"
+    return 1
+  fi
+  case "$slot" in
+    primary|backup)
+      case "$harness" in
+        agy|codex) ;;
+        *)
+          val_err="$slot harness must be agy or codex, got '$harness'"
+          return 1 ;;
+      esac
+      if printf '%s' "$model" | grep -qiE 'claude|sonnet|opus|haiku|fable'; then
+        val_err="$slot model '$model' is in-family"
+        return 1
+      fi ;;
+    fallback)
+      if [ "$harness" != claude ]; then
+        val_err="fallback harness must be claude, got '$harness'"
+        return 1
+      fi ;;
+  esac
+  return 0
+}
+
+set_slot() {
+  local role="$1" slot="$2" val="$3"
+  case "$role.$slot" in
+    plan.primary) plan_primary="$val"; [ "$val" = "$def_plan_primary" ] && plan_primary_def=1 || plan_primary_def=0 ;;
+    plan.backup) plan_backup="$val"; [ "$val" = "$def_plan_backup" ] && plan_backup_def=1 || plan_backup_def=0 ;;
+    plan.fallback) plan_fallback="$val"; [ "$val" = "$def_plan_fallback" ] && plan_fallback_def=1 || plan_fallback_def=0 ;;
+    ui.primary) ui_primary="$val"; [ "$val" = "$def_ui_primary" ] && ui_primary_def=1 || ui_primary_def=0 ;;
+    ui.backup) ui_backup="$val"; [ "$val" = "$def_ui_backup" ] && ui_backup_def=1 || ui_backup_def=0 ;;
+    ui.fallback) ui_fallback="$val"; [ "$val" = "$def_ui_fallback" ] && ui_fallback_def=1 || ui_fallback_def=0 ;;
+  esac
+}
+
+load_state() {
+  plan_primary="$def_plan_primary"; plan_primary_def=1
+  plan_backup="$def_plan_backup"; plan_backup_def=1
+  plan_fallback="$def_plan_fallback"; plan_fallback_def=1
+  ui_primary="$def_ui_primary"; ui_primary_def=1
+  ui_backup="$def_ui_backup"; ui_backup_def=1
+  ui_fallback="$def_ui_fallback"; ui_fallback_def=1
+
+  [ -e "$state_file" ] || return 0
+  [ -f "$state_file" ] && [ -r "$state_file" ] || state_fail "$state_file: cannot read state file"
+
+  local lineno=0 line key val role slot
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*($|#) ]]; then
+      continue
+    fi
+    if [[ ! "$line" =~ ^([^=]+)=(.+)$ ]]; then
+      state_fail "$state_file:$lineno: malformed line"
+    fi
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    case "$key" in
+      plan.primary|plan.backup|plan.fallback|ui.primary|ui.backup|ui.fallback) ;;
+      *) state_fail "$state_file:$lineno: unknown key '$key'" ;;
+    esac
+    role="${key%%.*}"
+    slot="${key#*.}"
+    validate_slot "$slot" "$val" || state_fail "$state_file:$lineno: $val_err"
+    set_slot "$role" "$slot" "$val"
+  done < "$state_file"
+}
+
+derive_model() {
+  local cur="$1" val="$2" cur_h cur_m cur_e new_h new_m new_e
+  IFS=: read -r cur_h cur_m cur_e <<< "$cur"
+  case "$val" in
+    *:*)
+      new_h="${val%%:*}"
+      new_m="${val#*:}" ;;
+    *)
+      new_h="$cur_h"
+      new_m="$val" ;;
+  esac
+  if [ "$new_h" = agy ]; then
+    case "$new_m" in
+      *-low|*-medium|*-high|*-xhigh|*-max) new_e="${new_m##*-}" ;;
+      *) new_e="$cur_e" ;;
+    esac
+  else
+    new_e="$cur_e"
+  fi
+  derived="$new_h:$new_m:$new_e"
+}
+
+derive_effort() {
+  local cur="$1" level="$2" cur_h cur_m cur_e
+  case "$level" in
+    low|medium|high|xhigh|max) ;;
+    *) cli_fail "invalid effort '$level'" ;;
+  esac
+  IFS=: read -r cur_h cur_m cur_e <<< "$cur"
+  if [ "$cur_h" = agy ]; then
+    case "$cur_m" in
+      *-low|*-medium|*-high|*-xhigh|*-max) cur_m="${cur_m%-*}-$level" ;;
+    esac
+  fi
+  derived="$cur_h:$cur_m:$level"
+}
+
+tier_bump() {
+  local h m e next
+  IFS=: read -r h m e <<< "$1"
+  case "$e" in
+    low) next=medium ;;
+    medium) next=high ;;
+    high) next=xhigh ;;
+    *) next=max ;;
+  esac
+  if [ "$h" = agy ]; then
+    case "$e" in
+      low|medium) ;;
+      *) derived="$1"; return 0 ;;
+    esac
+  fi
+  derive_effort "$1" "$next"
+}
+
+apply_tier() {
+  [ "$1" = risk ] || return 0
+  tier_bump "$res_primary"
+  res_primary="$derived"
+  if [ "$res_backup" != none ]; then
+    tier_bump "$res_backup"
+    res_backup="$derived"
+  fi
+}
+
+parse_fallback() {
+  local val="$1"
+  case "$val" in
+    *:*:*:*) cli_fail "invalid fallback '$val'" ;;
+    *:*:*) derived="$val" ;;
+    *:*) derived="claude:$val" ;;
+    *) cli_fail "invalid fallback '$val'" ;;
+  esac
+}
+
+print_slot() {
+  local role="$1" slot="$2" val="$3" is_def="$4"
+  if [ "$is_def" = 1 ]; then
+    printf '%s.%s=%s (default)\n' "$role" "$slot" "$val"
+  else
+    printf '%s.%s=%s\n' "$role" "$slot" "$val"
+  fi
+}
+
+show_role() {
+  local role="$1"
+  if [ "$role" = plan ]; then
+    print_slot plan primary "$plan_primary" "$plan_primary_def"
+    print_slot plan backup "$plan_backup" "$plan_backup_def"
+    print_slot plan fallback "$plan_fallback" "$plan_fallback_def"
+  else
+    print_slot ui primary "$ui_primary" "$ui_primary_def"
+    print_slot ui backup "$ui_backup" "$ui_backup_def"
+    print_slot ui fallback "$ui_fallback" "$ui_fallback_def"
+  fi
+}
+
+show_all() {
+  show_role plan
+  show_role ui
+}
+
+write_state() {
+  local lines=()
+  [ "$plan_backup" != "$def_plan_backup" ] && lines+=("plan.backup=$plan_backup")
+  [ "$plan_fallback" != "$def_plan_fallback" ] && lines+=("plan.fallback=$plan_fallback")
+  [ "$plan_primary" != "$def_plan_primary" ] && lines+=("plan.primary=$plan_primary")
+  [ "$ui_backup" != "$def_ui_backup" ] && lines+=("ui.backup=$ui_backup")
+  [ "$ui_fallback" != "$def_ui_fallback" ] && lines+=("ui.fallback=$ui_fallback")
+  [ "$ui_primary" != "$def_ui_primary" ] && lines+=("ui.primary=$ui_primary")
+
+  local f="$state_file"
+  if [ ${#lines[@]} -eq 0 ]; then
+    rm -f "$f"
+    return 0
+  fi
+
+  local next="" line
+  for line in "${lines[@]}"; do
+    next="${next:+$next$'\n'}$line"
+  done
+  case "$f" in
+    */*) mkdir -p "${f%/*}" ;;
+  esac
+  local tmp
+  tmp=$(mktemp "$f.XXXXXX")
+  printf '%s\n' "$next" > "$tmp"
+  mv "$tmp" "$f"
+}
+
+resolve_role() {
+  local role="$1"
+  if [ "$role" = plan ]; then
+    res_primary="$plan_primary"
+    res_backup="$plan_backup"
+    res_fallback="$plan_fallback"
+  else
+    res_primary="$ui_primary"
+    res_backup="$ui_backup"
+    res_fallback="$ui_fallback"
+  fi
+}
+
+apply_overrides() {
+  local ov_primary="$1" ov_model="$2" ov_effort="$3" ov_backup="$4" ov_fallback="$5"
+  if [ -n "$ov_primary" ]; then
+    validate_slot primary "$ov_primary" || cli_fail "$val_err"
+    res_primary="$ov_primary"
+  fi
+  if [ -n "$ov_model" ]; then
+    derive_model "$res_primary" "$ov_model"
+    res_primary="$derived"
+  fi
+  if [ -n "$ov_effort" ]; then
+    derive_effort "$res_primary" "$ov_effort"
+    res_primary="$derived"
+  fi
+  if [ -n "$ov_backup" ]; then
+    res_backup="$ov_backup"
+  fi
+  if [ -n "$ov_fallback" ]; then
+    parse_fallback "$ov_fallback"
+    res_fallback="$derived"
+  fi
+  validate_slot primary "$res_primary" || cli_fail "$val_err"
+  validate_slot backup "$res_backup" || cli_fail "$val_err"
+  validate_slot fallback "$res_fallback" || cli_fail "$val_err"
+}
+
+run_chain_or_entry() {
+  local mode="$1" role="" target_slot="" with_fallback=0
+  local ov_primary="" ov_model="" ov_effort="" ov_backup="" ov_fallback="" ov_tier=""
+  shift
+  [ $# -ge 1 ] || usage
+  case "$1" in
+    plan|ui) role="$1"; shift ;;
+    *) usage ;;
+  esac
+  if [ "$mode" = entry ]; then
+    [ $# -ge 1 ] || usage
+    case "$1" in
+      primary|backup|fallback) target_slot="$1"; shift ;;
+      *) usage ;;
+    esac
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --primary) [ $# -ge 2 ] || usage; ov_primary="$2"; shift 2 ;;
+      --model) [ $# -ge 2 ] || usage; ov_model="$2"; shift 2 ;;
+      --effort) [ $# -ge 2 ] || usage; ov_effort="$2"; shift 2 ;;
+      --backup) [ $# -ge 2 ] || usage; ov_backup="$2"; shift 2 ;;
+      --fallback) [ $# -ge 2 ] || usage; ov_fallback="$2"; shift 2 ;;
+      --tier) [ $# -ge 2 ] || usage; ov_tier="$2"; shift 2 ;;
+      --with-fallback) [ "$mode" = chain ] || usage; with_fallback=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  if [ -n "$ov_tier" ]; then
+    [ "$role" = plan ] || cli_fail "--tier applies to the plan role only"
+    case "$ov_tier" in
+      docs|small|default|risk) ;;
+      *) cli_fail "invalid tier '$ov_tier'" ;;
+    esac
+  fi
+  load_state
+  resolve_role "$role"
+  apply_tier "$ov_tier"
+  apply_overrides "$ov_primary" "$ov_model" "$ov_effort" "$ov_backup" "$ov_fallback"
+  if [ "$mode" = chain ]; then
+    local out="$res_primary"
+    [ "$res_backup" != none ] && out="$out,$res_backup"
+    [ "$with_fallback" = 1 ] && out="$out,$res_fallback"
+    printf '%s\n' "$out"
+  else
+    case "$target_slot" in
+      primary) printf '%s\n' "$res_primary" ;;
+      backup) printf '%s\n' "$res_backup" ;;
+      fallback) printf '%s\n' "$res_fallback" ;;
+    esac
+  fi
+}
+
+run_cmd() {
+  if [ $# -eq 0 ]; then
+    load_state
+    show_all
+    return 0
+  fi
+  local explicit_role=0 role=plan verb="" val=""
+  case "$1" in
+    plan|ui) explicit_role=1; role="$1"; shift ;;
+  esac
+  [ $# -ge 1 ] || usage
+  verb="$1"; shift
+  load_state
+  resolve_role "$role"
+  case "$verb" in
+    primary)
+      [ $# -eq 1 ] || usage
+      val="$1"
+      validate_slot primary "$val" || cli_fail "$val_err"
+      set_slot "$role" primary "$val"
+      write_state
+      show_role "$role" ;;
+    model)
+      [ $# -eq 1 ] || usage
+      derive_model "$res_primary" "$1"
+      val="$derived"
+      validate_slot primary "$val" || cli_fail "$val_err"
+      set_slot "$role" primary "$val"
+      write_state
+      show_role "$role" ;;
+    effort)
+      [ $# -eq 1 ] || usage
+      derive_effort "$res_primary" "$1"
+      val="$derived"
+      validate_slot primary "$val" || cli_fail "$val_err"
+      set_slot "$role" primary "$val"
+      write_state
+      show_role "$role" ;;
+    backup)
+      [ $# -eq 1 ] || usage
+      val="$1"
+      validate_slot backup "$val" || cli_fail "$val_err"
+      set_slot "$role" backup "$val"
+      write_state
+      show_role "$role" ;;
+    fallback)
+      [ $# -eq 1 ] || usage
+      parse_fallback "$1"
+      val="$derived"
+      validate_slot fallback "$val" || cli_fail "$val_err"
+      set_slot "$role" fallback "$val"
+      write_state
+      show_role "$role" ;;
+    reset)
+      if [ "$explicit_role" = 0 ] && [ $# -eq 1 ] && [ "$1" = all ]; then
+        set_slot plan primary "$def_plan_primary"
+        set_slot plan backup "$def_plan_backup"
+        set_slot plan fallback "$def_plan_fallback"
+        set_slot ui primary "$def_ui_primary"
+        set_slot ui backup "$def_ui_backup"
+        set_slot ui fallback "$def_ui_fallback"
+        write_state
+        show_all
+      elif [ $# -eq 0 ]; then
+        if [ "$role" = plan ]; then
+          set_slot plan primary "$def_plan_primary"
+          set_slot plan backup "$def_plan_backup"
+          set_slot plan fallback "$def_plan_fallback"
+        else
+          set_slot ui primary "$def_ui_primary"
+          set_slot ui backup "$def_ui_backup"
+          set_slot ui fallback "$def_ui_fallback"
+        fi
+        write_state
+        show_role "$role"
+      else
+        usage
+      fi ;;
+    *) usage ;;
+  esac
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  chain) run_chain_or_entry "$@" ;;
+  entry) run_chain_or_entry "$@" ;;
+  show) shift; [ $# -eq 0 ] || usage; load_state; show_all ;;
+  cmd) shift; run_cmd "$@" ;;
+  *) usage ;;
+esac

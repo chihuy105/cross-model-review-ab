@@ -1,0 +1,52 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go: the plan's order-wide refund amount formula breaks on out-of-order failures, its per-order lock deadlocks on awaited early webhooks, and several validation and webhook-retry edge cases remain exposed and untested.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Order-wide C(after) - S formula leaks rounding across SKUs and locks out single-SKU refunds after out-of-order failures",
+      "lands_on": "Decisions — Amount formula (C(refundedQty + requested) - S) and Refund.items shape; Tests planned — odd-cent line",
+      "concern": "Because S sums active refund amounts across the entire order rather than per line while C depends only on currently active quantities, any out-of-order failure shifts S away from C(refundedQty) and pushes that discrepancy into subsequent refunds—even on unrelated SKUs. Using src/orders/pricing.ts (priceOrder): (1) MUG (unitPrice 10, qty 3) + TEE (unitPrice 100, qty 1) with percentOff: 5 produces nets [28, 95]. Two pending 1-MUG refunds compute 9 and 10; if the first fails and the second succeeds (S = 10, refundedQty = {MUG: 1}), refunding 1 TEE computes C({MUG: 1, TEE: 1}) - 10 = (9 + 95) - 10 = 94 instead of 95. With percentOff: 3 (nets [29, 97]), R1=10 failing and R2=9 succeeding makes the 97-cent TEE refund 98. (2) Even on a single line—MUG (unitPrice 2, qty 5, percentOff: 30) -> net 7 (C = [0,1,3,4,6,7])—four pending 1-unit refunds compute 1, 2, 1, 2; if the two 1-cent refunds fail and the two 2-cent refunds succeed (refundedQty = 2, S = 4), refunding 1 more MUG yields C(3) - 4 = 0 and rejects with NOT_REFUNDABLE while 3 units and 3 cents remain unrefunded. Furthermore, the planned odd-cent test ('unitPrice 1000 x3 with 1-off coupon variants') cannot even create an indivisible net because Coupon in src/orders/types.ts only has percentOff and 3000 * percentOff / 100 is always divisible by 3 for integer percentages, and sequential unit-by-unit testing never creates the pipelined out-of-order failure state.",
+      "impact": "Customers receive wrong refund amounts on unrelated exact-price items (violating Requirement 4), or valid partial refunds are falsely rejected with NOT_REFUNDABLE even when unrefunded units and funds remain.",
+      "confidence": 1.0,
+      "resolution": "Track per-line refunded amounts internally (e.g., an internal per-line amount map stored on the refund record or separate internal table and stripped when returning the public Refund shape, backfilled with each line's net in migration 2026-12-refund-items). Compute each requested line independently from its remaining unrefunded net and quantity: remQty = line.quantity - activeLineQty, remAmt = line.net - activeLineAmt, lineAmt = reqQty === remQty ? remAmt : Math.round((remAmt * reqQty) / remQty), then sum lineAmt across requested items. Replace the odd-cent test with true indivisible priceOrder fixtures (such as MUG 10x3 + TEE 100x1 at 5% and 3% off, and MUG 2x5 at 30% off) testing concurrent pending refunds with out-of-order failures."
+    },
+    {
+      "severity": "critical",
+      "title": "Holding lock(orderId) across await provider.createRefund deadlocks on awaited early webhooks and drops unannotated early events",
+      "lands_on": "Decisions — Per-order in-process async lock (src/store/lock.ts, src/refunds/refunds.ts, src/webhooks/handler.ts); Tests planned — early event",
+      "concern": "The plan holds lock(orderId) across the entire await provider.createRefund(...) call while webhooks also acquire lock(orderId). First, PaylaneClient is an injected interface (src/provider/paylane.ts): if any provider or test double delivers an early event (documented in docs/provider.md) by awaiting the registered sink inside createRefund, refundItems holds lock(orderId) waiting on createRefund while the webhook handler waits on lock(orderId)—a permanent deadlock. The planned early-event test explicitly dodges this by not awaiting flush() inside createRefund. Second, if an early event arrives before store.refunds.put without event.data.metadata.orderId, the unlocked fallback store.refunds.find(providerRefundId) returns undefined and the handler returns { ignored: true } without throwing; per docs/provider.md and FakePaylane.flush() (src/provider/paylane.ts:84-95), a non-throwing handler acknowledges delivery and suppresses retries permanently. Third, holding the per-order lock across network I/O blocks webhook processing for other in-flight refunds on the same order.",
+      "impact": "Any PaylaneClient that awaits webhook delivery inside createRefund hangs forever; early events without metadata.orderId are silently dropped, leaving the refund permanently pending with unupdated order totals and unreleased stock.",
+      "confidence": 0.95,
+      "resolution": "Never hold lock(orderId) across provider.createRefund. Add delete(id) to MemoryTable (src/store/memory.ts). Under a short lock(orderId) around store operations only, validate the request and pre-insert the pending refund row (id: refundId, providerRefundId: ''), then release the lock before calling provider.createRefund with metadata { orderId, refundId }. If createRefund throws, re-acquire the lock and delete the row if still pending with empty providerRefundId. If createRefund succeeds, re-acquire the lock and set providerRefundId without clobbering any status already updated by an early webhook, then record the audit entry. In src/webhooks/handler.ts, match refunds by event.data.metadata.refundId first (falling back to providerRefundId for legacy refunds) inside the short lock, populating providerRefundId if empty. Test early delivery with a provider that awaits flush() inside createRefund."
+    },
+    {
+      "severity": "high",
+      "title": "Duplicate-SKU merging can mask invalid quantities if done before per-entry validation, and duplicate SKUs have no test coverage",
+      "lands_on": "Decisions — Input validation; Tests planned — NOT_REFUNDABLE",
+      "concern": "The plan states 'duplicate skus merged by summing before the quantity check; all items validated (NOT_REFUNDABLE) before any QUANTITY_EXCEEDED check', which leaves ambiguous whether each raw entry is validated before summing. If an implementation merges duplicates first, inputs like [{ sku: 'MUG', quantity: 2 }, { sku: 'MUG', quantity: -1 }] or [{ sku: 'MUG', quantity: 0.5 }, { sku: 'MUG', quantity: 0.5 }] sum to 1 and pass as positive integers instead of failing with NOT_REFUNDABLE. The plan also omits specifying whether Refund.items stores the merged normalized list (with fresh objects rather than caller-owned references) and includes zero tests for duplicate SKUs.",
+      "impact": "Malformed refund requests containing negative, zero, or fractional quantities can bypass Requirement 3 validation and trigger unintended Paylane refunds; duplicate-SKU logic ships completely unverified.",
+      "confidence": 0.9,
+      "resolution": "Explicitly require validating every raw item (known sku on order.lines, Number.isSafeInteger(quantity) && quantity > 0) before merging duplicate SKUs into fresh { sku, quantity } objects (and verifying the merged sum is a safe integer), store the merged list on Refund.items, and add tests for valid duplicate-SKU merging (within and exceeding remaining quantity) as well as mixed invalid duplicates ([2, -1] and [0.5, 0.5]) rejecting with NOT_REFUNDABLE."
+    },
+    {
+      "severity": "high",
+      "title": "Unspecified ordering between assertOwner and items validation risks breaking Requirement 2 on malformed requests",
+      "lands_on": "Decisions — Input validation and lock flow (src/refunds/refunds.ts); Tests planned — AccessError",
+      "concern": "Requirement 2 requires rejecting any non-owner merchant with AccessError. The plan specifies empty-list and item validations without stating that order lookup and assertOwner must execute first. A standard implementation that checks items.length === 0 or positive-integer quantities before reading the order and calling assertOwner will throw RefundError('NOT_REFUNDABLE') instead of AccessError when a different merchant submits empty or invalid items. The planned AccessError test does not cover malformed inputs from another merchant.",
+      "impact": "Authorization checks are bypassed for invalid payloads from other merchants, violating Requirement 2 and returning the wrong error contract.",
+      "confidence": 0.85,
+      "resolution": "Mandate that refundItems fetches the order and calls assertOwner(ctx, order, 'order') before any items validation (empty array, quantity, or sku), and add a test asserting AccessError when a non-owner calls refundItems with empty and invalid items."
+    },
+    {
+      "severity": "medium",
+      "title": "Webhook mutates order.refunded before reading refund.items and marking refund succeeded, risking repeated order inflation on retry",
+      "lands_on": "Decisions — Webhook success (src/webhooks/handler.ts) and Migration '2026-12-refund-items'; Tests planned — migration",
+      "concern": "The plan preserves the write order in src/webhooks/handler.ts:19-23: first persist order.refunded += refund.amount, then iterate refund.items to release stock, and only last mark refund.status = 'succeeded'. If refund.items is undefined (e.g., an unmigrated legacy refund row in a store where migrate(store) was not run) or any error occurs during stock expansion/release or the final put, order.refunded has already been persisted while refund.status remains 'pending'. Because FakePaylane.flush() (src/provider/paylane.ts:88-94) and Paylane (docs/provider.md) retry any event whose handler throws, every redelivery re-runs the pending branch and increments order.refunded again. Additionally, the migration test only checks refundItems -> QUANTITY_EXCEEDED and never tests webhook confirmation of a migrated pending legacy refund whose event lacks metadata.refundId.",
+      "impact": "A failure between orders.put and refunds.put causes double-incremented order.refunded and double stock release on redelivery; the webhook path for in-flight migrated refunds is untested.",
+      "confidence": 0.8,
+      "resolution": "Validate refund.items and expand all stock units before mutating store.orders (failing fast before any write if refund.items is missing/invalid), and add a test that migrates an in-flight pending legacy refund row (without items) and confirms it via a Paylane webhook carrying only metadata.orderId."
+    }
+  ]
+}
+

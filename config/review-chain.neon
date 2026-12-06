@@ -1,0 +1,3 @@
+plan.primary=agy:gemini-4-neon-high:high
+plan.backup=none
+plan.fallback=claude:opus:high

@@ -1,0 +1,87 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go as written. The refund lifecycle has three unguarded state transitions. Each can refund a customer twice, or can move money without the order total, stock and audit trail following. The amount formula itself holds, because the final-remainder rule keeps the sum equal to captured; the risk is in the failure and concurrency handling around it.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Marking the row failed on any createRefund throw opens the door to a double refund",
+      "lands_on": "Decisions: Row before provider ('if createRefund throws, mark the row failed and rethrow'); Webhook ('ignore unless pending'); Known risks",
+      "concern": "A timeout or network error after Paylane accepted the request is indistinguishable from a rejection under this rule. The row becomes failed, so its units count as unheld again. The next refundItems or refundOrder call creates a new refund id and therefore a new idempotency key `refund-<new id>`, so Paylane creates a second refund for the same units. When the first refund's refund.succeeded event arrives, the webhook ignores it because the row is not pending. docs/provider.md:19 says Paylane enforces the captured cap, so the alternative outcome is that the final-remainder refund is rejected with 'exceeds remaining' and the last units can never be refunded. The plan lists this as a known risk but schedules no mitigation and no test.",
+      "impact": "Either the customer is refunded twice for the same units, or a refund Paylane completed never reaches order.refunded, stock or the audit trail and is silently ignored. Payout and compliance figures then disagree with Paylane.",
+      "confidence": 0.8,
+      "resolution": "Mark failed only on a definitive rejection: PaylaneError validation or cap errors, which provider.md:19 says create nothing. On any other throw, leave the row pending with providerRefundId '' and rethrow, so the outcome comes from the webhook keyed by metadata.refundId or from a retry that reuses the same refund id and idempotency key. In the webhook, do not ignore a refund.succeeded event for a failed row: apply it, or record an audit entry such as 'refund.orphaned' and throw so it stays visible. Add tests for a provider that throws after accepting the refund and for a late succeeded event on a failed row."
+    },
+    {
+      "severity": "high",
+      "title": "Patching providerRefundId outside the order lock can turn a succeeded refund back into pending",
+      "lands_on": "Decisions: Row before provider ('after the call returns, re-read the row and patch only providerRefundId'); Concurrency (only validate + pending write are under lock)",
+      "concern": "MemoryTable.put replaces the whole row, and get/put each yield on setImmediate (src/store/memory.ts:4, 9-18). docs/provider.md:35 allows an event to arrive before createRefund returns. The plan does not put the post-call patch under the order lock. Interleaving: the patch re-reads the row as pending, the webhook (holding the lock) writes succeeded and applies the money and stock, then the patch writes {pending, providerRefundId} over it. A redelivery, which provider.md:34 guarantees can happen, then sees a pending row and applies the refund a second time. The planned early-event test only checks that it ends succeeded without deadlock, so it would not catch this interleaving.",
+      "impact": "order.refunded is incremented twice and stock is released twice for one refund. The order status can show refunded while Paylane refunded only part of the order.",
+      "confidence": 0.75,
+      "resolution": "Do the post-call re-read and patch under lock `order:<id>`, write only providerRefundId onto the freshly read row, and never write a status there. Add a test with a wrapper provider that delivers the event during createRefund and redelivers it afterwards, then assert refunded and stock moved exactly once."
+    },
+    {
+      "severity": "high",
+      "title": "The failed-row write on throw overwrites whatever state an early event already applied",
+      "lands_on": "Decisions: Row before provider ('if createRefund throws, mark the row failed (under lock)')",
+      "concern": "The plan writes failed without any condition. If the refund.succeeded event was delivered inside createRefund and then the call throws (for example a timeout on the response), the row already reads succeeded. order.refunded has grown and stock is released, and the unconditional write sets the row to failed. The units then count as unheld and can be refunded again.",
+      "impact": "Money and stock have already moved but the row says failed, so the same units can be refunded a second time.",
+      "confidence": 0.7,
+      "resolution": "Make every status write a guarded transition: re-read under lock and move pending -> failed only if the row is still pending. Apply the same guard in the webhook and test it with the early-event-then-throw wrapper."
+    },
+    {
+      "severity": "medium",
+      "title": "Units priced at zero can never be refunded, and orders containing them can never reach 'refunded'",
+      "lands_on": "Decisions: Amount ('a computed amount <= 0 is rejected with NOT_REFUNDABLE'); Requirement 5 and 6",
+      "concern": "priceOrder (src/orders/pricing.ts:4-17) does not reject unitPrice 0. A small line.net split by allocate can also give some units 0. Returning only such units is rejected. If they are the last unheld units, the final remainder is captured - held = 0 and is rejected too. Those units are never returned to stock, and the status rule ('every unit held by succeeded refunds') can never be met.",
+      "impact": "A free gift or a heavily discounted unit cannot be returned at all. Its stock is lost, and the order stays partially_refunded forever, so it counts in openOrders indefinitely.",
+      "confidence": 0.6,
+      "resolution": "Either reject only when the total amount is 0 and all requested units are zero-priced and complete them locally (mark the refund succeeded without calling Paylane, release stock, record an audit entry), or decide explicitly that zero-priced units are not returnable and exclude them from the 'everything refunded' status check. Add a test either way."
+    },
+    {
+      "severity": "medium",
+      "title": "refundOrder's ALREADY_REFUNDED check runs outside the lock, so the error code is wrong under concurrency",
+      "lands_on": "Decisions: refundOrder ('keeps its ALREADY_REFUNDED check, then goes through the same internal path'); Requirement 7",
+      "concern": "The plan places the existing check (src/refunds/refunds.ts:15-16) before the shared path, and only the shared path takes the lock. If a refundItems or second refundOrder call writes its pending row between the check and the lock, refundOrder fails with QUANTITY_EXCEEDED instead of ALREADY_REFUNDED. The planned concurrency test covers only refundItems against refundItems.",
+      "impact": "Requirement 7's error contract breaks under concurrent requests, and callers that branch on ALREADY_REFUNDED mishandle the case.",
+      "confidence": 0.65,
+      "resolution": "Pass a precondition hook into the shared path so the ALREADY_REFUNDED check runs inside lock `order:<id>` on the same reads used for held units. Add a concurrent refundOrder + refundItems test asserting the loser gets ALREADY_REFUNDED."
+    },
+    {
+      "severity": "medium",
+      "title": "No version-skew or rollback handling for rows the other release does not understand",
+      "lands_on": "Decisions: Migration; Webhook; Out of scope (no rollback note)",
+      "concern": "During a rolling deploy, the old refundOrder can write refund rows without `items` after the migration has run. The plan's held-unit and stock-release logic then reads refund.items as undefined. Rolling back is worse. The old webhook (src/webhooks/handler.ts:20-22) releases every line at full quantity for any succeeded refund, so a pending partial refund that succeeds after rollback restocks the whole order. The old handler also looks up by providerRefundId only, so an early event for a row still at '' is dropped. The old code does not know the partially_refunded status either.",
+      "impact": "Inventory is inflated by unreturned units after a rollback, and the new code can crash on rows written by the old release.",
+      "confidence": 0.55,
+      "resolution": "In the new code, treat a missing `items` as the whole order at full quantity instead of relying only on the migration. Add a rollback section: either ship a preparatory release first that makes the old webhook release `refund.items ?? all lines`, or document that rollback is unsafe while partial refunds are pending."
+    },
+    {
+      "severity": "medium",
+      "title": "No audit entry when the money-moving call throws",
+      "lands_on": "Decisions: Audit ('records refund.requested ... before returning'); AGENTS.md audit rule",
+      "concern": "AGENTS.md requires every service call that asks Paylane to move money to record an audit entry before it returns, and compliance exports read only that table. Under the plan, the throw path marks the row failed and rethrows with no audit entry, even when Paylane may have accepted the refund (finding 1). The webhook also records nothing when a refund succeeds or fails.",
+      "impact": "Compliance exports can miss a refund that Paylane actually executed, with no trace that it was attempted.",
+      "confidence": 0.6,
+      "resolution": "Record an audit entry on every exit of the shared path, for example 'refund.requested' on success and 'refund.request_errored' with the amount on a throw, before returning or rethrowing. Assert this in a test with a throwing provider."
+    },
+    {
+      "severity": "medium",
+      "title": "The webhook's success path has several writes with no stated order and no way to detect a repeat",
+      "lands_on": "Decisions: Webhook (succeeded branch); Requirement 5 ('back to stock exactly once')",
+      "concern": "The plan lists the effects as: refund succeeded, order.refunded += amount, status, then stock release. It does not fix their order or make them atomic. The lock serialises in-process calls but does not cover a write that throws partway through. AGENTS.md says rows outlive releases, so the store is meant to persist. If the refund row is written succeeded first and a later step fails, redelivery is ignored and order.refunded never grows. If the order is written first, redelivery re-applies the amount and releases stock again. This is an inference from the plan text, since the store implementation may change.",
+      "impact": "order.refunded and stock end up permanently wrong for that refund, and nothing flags it.",
+      "confidence": 0.4,
+      "resolution": "Make applying a refund to the order detectable as already done, for example an appliedRefundIds list on Order with its own migration, and write the order before flipping the refund row. Then a redelivery after a partial failure finishes the remaining steps without double-applying, and only the side effects not yet done run."
+    },
+    {
+      "severity": "medium",
+      "title": "The lock registry belongs to createApp, but the store can be injected and shared",
+      "lands_on": "Change Map: src/app.ts ('create one lock registry'); src/store/lock.ts",
+      "concern": "createApp accepts `store` (src/app.ts:12-13). Two app instances built on one store, which the API allows, get separate registries, so neither the validate-and-write lock nor the webhook lock excludes the other instance. The planned concurrency tests use a single app, so they would pass anyway.",
+      "impact": "Units are refunded twice and webhooks applied twice whenever more than one app shares a store, even within one process.",
+      "confidence": 0.4,
+      "resolution": "Key the lock registry to the Store, for example a WeakMap<Store, Locks> inside lock.ts, so every app on the same store shares it. State in Known risks that a persistent store needs a store-level conditional write or transaction in place of the mutex."
+    }
+  ]
+}

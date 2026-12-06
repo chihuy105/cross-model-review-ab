@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "Do not execute this plan as written. When the Paylane call throws, the plan marks the refund failed, and that can refund the same units twice. A refund that rounds to 0 is never handled. The lock scheme leaves one stale-read hole and one way to deadlock. The tests named would not catch any of these.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Marking the row failed when createRefund throws can refund the same units twice and leave no audit entry",
+      "lands_on": "Change Map src/refunds/refunds.ts: 'if createRefund throws, mark the row failed and rethrow'; Amount algorithm 'non-failed refunds'",
+      "concern": "A throw from createRefund does not prove that Paylane created nothing. A timeout, a dropped connection or a 5xx can come after Paylane already accepted the refund. The plan marks the row failed in that case. The webhook's status guard only processes pending rows, so the later refund.succeeded event is ignored. order.refunded is never increased and the stock is never released. Because failed refunds do not count against the remaining quantity, the same units can be refunded again. The new attempt gets a new refund.id and so a new idempotency key `refund-${refund.id}`. Paylane then creates a second real refund, limited only by what is left on the charge (docs/provider.md: refunds cannot exceed the captured amount). No audit entry is written on the throw path, so money can move with nothing in the audit table, which breaks the AGENTS.md compliance rule.",
+      "impact": "The customer can be paid twice for the same units. order.refunded drifts away from Paylane's real total, payouts and net sales come out wrong, and compliance exports are missing a money movement.",
+      "confidence": 0.8,
+      "resolution": "Mark the row failed only when Paylane definitely rejected the request, such as a validation or over-limit error. On a timeout or unknown error, keep the row pending, record an audit entry such as 'refund.requested' or 'refund.unknown', and retry later with the same `refund-${refund.id}` key. Change the webhook so a refund.succeeded event for a row marked failed is still applied, so it can reconcile. Add tests where createRefund throws after recording the refund, and assert that a retry cannot over-refund."
+    },
+    {
+      "severity": "high",
+      "title": "Zero-amount refunds are never handled: Paylane rejects them and orders can never reach 'refunded'",
+      "lands_on": "Amount algorithm: allocate(remainingNet, [quantity, remainingQty - quantity])[0]; Requirement 6 status rule",
+      "concern": "src/money/allocate.ts uses largest-remainder rounding. The first share can be 0: allocate(1, [1, 2]) returns [0, 1]. A line can also have net 0 under a 100% coupon (src/orders/pricing.ts). When the summed refund amount is 0, Paylane rejects it (docs/provider.md: 'rejects fractional or non-positive amounts'; FakePaylane throws 'invalid amount'). Under this plan, the row is marked failed and a PaylaneError reaches the caller instead of a RefundError. Because the 'refunded' status is decided by quantities refunded through succeeded refunds, zero-value units can never be marked refunded. Their stock is also never returned.",
+      "impact": "Partial refunds of cheap or fully discounted units fail with a provider error. Those orders stay 'partially_refunded' forever and their stock is never returned.",
+      "confidence": 0.75,
+      "resolution": "Define what happens when the total is 0. One option is to skip Paylane, store the refund as succeeded straight away, release the stock, update the status and record an audit entry with amount 0. The other is to reject it with NOT_REFUNDABLE and document that. Also decide whether item amounts of 0 are allowed when the total is above 0. Add tests for net 1 with quantity 3, and for a line with a 100% coupon."
+    },
+    {
+      "severity": "high",
+      "title": "Webhook can read the refund row before taking the lock, then overwrite fields with stale data",
+      "lands_on": "Change Map src/webhooks/handler.ts: 'find refund by providerRefundId, else by data.metadata.refundId; run under the same lock keyed by orderId'",
+      "concern": "The lock key is orderId. The plan only gets orderId by looking up the refund row, so the natural build is: find the row, then lock, then write `{...refund, status}`. src/webhooks/handler.ts already writes back a spread of the row it read. Take the case the plan itself names, where the event arrives before createRefund returns. The handler reads the pre-persisted row with providerRefundId '' and waits on the lock. Meanwhile refundItems writes providerRefundId. The handler then writes the stale copy, wiping providerRefundId. The same stale copy also makes the 'only pending is processed' guard check an old status, so two concurrent deliveries can both pass it. The plan never says to re-read the row inside the lock. This is an inference about how the builder will order the steps.",
+      "impact": "providerRefundId is lost on stored refunds. Two concurrent duplicate deliveries can both add to order.refunded and release stock twice, which breaks the 'exactly once' requirement.",
+      "confidence": 0.6,
+      "resolution": "Say explicitly: take orderId from event.data.metadata.orderId (falling back to a lookup), acquire the lock, then re-read the refund and the order inside the lock and check the status there. Write back only the fields that change, starting from the row read inside the lock. Add a test that delivers the same event twice at the same time, for example by calling handle(event) twice through Promise.all."
+    },
+    {
+      "severity": "high",
+      "title": "The lock is not re-entrant and is held across the network call, so it can deadlock and blocks all refund work for that order",
+      "lands_on": "Least sure; Change Map src/lock.ts and 'both run under lock(orderId)'",
+      "concern": "FakePaylane only delivers events on flush(), so tests will never show a deadlock. Two real deadlocks remain. (1) withLock is a non-re-entrant keyed mutex. The reuse rule pushes toward refundOrder calling refundItems, or a shared helper that also takes the lock. Either way the same orderId lock is taken twice and the call hangs forever. (2) A provider adapter that calls the event sink in-process before createRefund resolves would make the handler wait on a lock whose owner is waiting for createRefund. A real HTTP webhook does not have problem (2). Even without a deadlock, a slow or 429-throttled Paylane call holds the lock with no timeout. Every refund attempt and webhook for that order queues behind it. Each slow webhook response triggers a Paylane redelivery, which adds yet another waiter.",
+      "impact": "Refund calls for that order hang forever, and webhook processing for it stalls. Nothing in the planned tests would catch either.",
+      "confidence": 0.55,
+      "resolution": "Hold the lock only while reserving: validate, then write the pending row with its items so it counts against the remaining quantity, then release the lock. Call Paylane outside the lock. After the call, write providerRefundId as a field-level update under the lock. The pending row already stops a second request from taking the same units, so the lock no longer needs to cover the network call. Put lock acquisition only in the public entry points, with one shared internal function that never takes the lock. Add a test where refundOrder and refundItems run at the same time on one order."
+    },
+    {
+      "severity": "medium",
+      "title": "Per-row idempotency keys mean a client retry of refundItems creates a second refund",
+      "lands_on": "Change Map src/refunds/refunds.ts: idempotencyKey `refund-${refund.id}`",
+      "concern": "refundItems takes no request id from the caller. Each call makes a new refund.id, so each call sends Paylane a new key. Suppose a caller times out and retries refundItems(ctx, order, [{sku: 'MUG', quantity: 1}]) on a line of 3. The quantity check passes again and a second refund goes out. The old fixed key at least made refundOrder idempotent. The new design removes all idempotency for the new endpoint. Paylane's own idempotency (docs/provider.md) cannot help, because the key changes on every call.",
+      "impact": "The same request can refund units twice if a client or a future HTTP layer retries.",
+      "confidence": 0.6,
+      "resolution": "Add an optional caller-supplied idempotencyKey or requestId to refundItems. Store it on the Refund row and return the existing row when the same key is sent again. Use `refund-${requestId}` as the Paylane key when it is given. If you leave it out, write down that retries are unsafe and test the retry behaviour."
+    },
+    {
+      "severity": "medium",
+      "title": "New code assumes refund.items always exists, but rows written by the old release can arrive after the migration has run",
+      "lands_on": "Change Map src/store/migrations.ts '2026-12-refund-items'; src/webhooks/handler.ts 'release only refund.items'",
+      "concern": "AGENTS.md says the deploy runs migrate(store) and only then does the new release take traffic. Until that switch, the old release keeps serving and keeps writing Refund rows with no items field. The migration has already been recorded as applied, so those rows are never backfilled. The new handler and the remaining-quantity calculation will then hit undefined items. The handler would either throw, so Paylane redelivers for 3 days, or release no stock at all.",
+      "impact": "Webhooks crash or stock is never released for refunds created during the deploy window, and remaining-quantity checks fail on those orders.",
+      "confidence": 0.5,
+      "resolution": "Have the new code treat missing items as 'every line of the order at full quantity, amount = line.net', because old refunds were always full-order refunds. Do this in one shared reader used by both refunds.ts and handler.ts. Keep the migration as the normal path. Add a test with a refund row that has no items and was written after the migration ran."
+    },
+    {
+      "severity": "medium",
+      "title": "The test list cannot reach the risky paths the plan relies on",
+      "lands_on": "Change Map test/refund-items.test.ts",
+      "concern": "FakePaylane.flush() empties the outbox at the moment it is called. createRefund adds its event only after an await, so 'event arrives before createRefund returns' cannot be reproduced with the current fake. The metadata.refundId lookup path therefore stays untested. The 'concurrent refundItems cannot over-refund' test would pass even with no lock at all, because Paylane caps the total per charge. Two concurrent requests for different units of the same line both fit under that cap, so the test has to assert on item quantities, not only on amounts. There is also no test for a createRefund error, a zero amount, or duplicate deliveries at the same time.",
+      "impact": "The race-condition and idempotency fixes could ship broken, or be dead code, while the test suite stays green.",
+      "confidence": 0.65,
+      "resolution": "Deliver events directly through app.webhooks(event) to simulate early and duplicate delivery, or add a test-only hook to FakePaylane that delivers an event before createRefund resolves. Assert on per-line refunded quantities, not only amounts, in the concurrency test. Add tests for a createRefund error and for the zero-amount case."
+    }
+  ]
+}

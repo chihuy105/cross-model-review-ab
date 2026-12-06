@@ -1,0 +1,88 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go: the plan contains money-math, payout, inventory, migration, audit, validation, and concurrency/webhook defects that will corrupt balances, stock, and order state.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Rounded unitPrice(line) * quantity drifts from line.net, causing Paylane rejections and stuck orders",
+      "lands_on": "Step 3, Step 6, Decisions ('Price per unit'), src/orders/receipt.ts",
+      "concern": "Step 3 computes refund amounts as `unitPrice(line) * quantity` using `unitPrice` from `src/orders/receipt.ts` (`Math.round(line.net / line.quantity)`). Because `line.net` after coupon allocation (`src/orders/pricing.ts`) is not always divisible by `line.quantity`, rounding drifts in both directions. When `unitPrice` rounds up (e.g., 3 units at 333 with a 10% coupon: `gross=999`, `discount=100`, `net=899`, `unitPrice=300`), refunding all 3 units requests `900 > 899`, which Paylane rejects (`src/provider/paylane.ts` throws `PaylaneError` and `docs/provider.md` forbids refunds exceeding `captured`). When `unitPrice` rounds down (e.g., 3 units at 335 with 10% coupon: `gross=1005`, `discount=101`, `net=904`, `unitPrice=301`), refunding all 3 units totals `903 < 904`: the customer is shortchanged and `order.refunded === order.captured` in Step 6 is never satisfied.",
+      "impact": "Merchants cannot complete full refunds on discounted multi-unit lines (Paylane rejects the final refund), or customers are under-refunded and orders with zero remaining refundable units stay permanently stuck in `partially_refunded`. Step 7's tests use 2x1200 with 10% off (`net=2160`, divisible by 2), so the test suite will miss this.",
+      "confidence": 1.0,
+      "resolution": "Allocate `line.net` across the `line.quantity` units using `allocate(line.net, Array(line.quantity).fill(1))` from `src/money/allocate.ts` and sum the exact slice `[already, already + quantity]` so every partial refund sequence sums to `line.net` with zero drift. Add tests in `test/refund-items.test.ts` with non-divisible discounted lines (both round-up and round-down cases) refunded one unit at a time until `status === 'refunded'`."
+    },
+    {
+      "severity": "critical",
+      "title": "Webhook restocking drops catalog bundle expansion, leaking component stock on all bundle refunds",
+      "lands_on": "Step 6, Change Map (src/webhooks/handler.ts), Dependency surface",
+      "concern": "`src/orders/orders.ts` reserves inventory via `expand(catalog, line.sku, line.quantity)` and stores the bundle SKU on `order.lines`; `src/webhooks/handler.ts` currently releases stock using the same `expand(catalog, line.sku, line.quantity)`. Step 6 replaces that loop with `for (const item of refund.items) inventory.release(item.sku, item.quantity)` and drops `expand` (and omits `src/catalog/catalog.ts` from Dependency surface). Because `Inventory.release` (`src/inventory/inventory.ts`) silently creates keys for unknown SKUs instead of throwing, refunding any bundle SKU—via either `refundItems` or `refundOrder`—adds phantom stock under the bundle SKU while never restoring component SKUs.",
+      "impact": "Silent, permanent inventory corruption on every bundle refund (including a regression in existing `refundOrder`), undetected because Step 7 does not test any catalog bundles.",
+      "confidence": 1.0,
+      "resolution": "Keep `expand(catalog, item.sku, item.quantity)` inside the `for (const item of refund.items)` loop in `src/webhooks/handler.ts`, add `src/catalog/catalog.ts` to Dependency surface, and add a bundle-SKU partial and full refund test asserting component stock quantities."
+    },
+    {
+      "severity": "critical",
+      "title": "payouts.balance ignores order.refunded on partially_refunded orders, overpaying merchants",
+      "lands_on": "Change Map, Dependency surface, Step 1, Step 6 (new OrderStatus 'partially_refunded')",
+      "concern": "`src/payouts/payouts.ts` computes `balance(ctx)` by filtering `order.status !== 'refunded'` and summing full `order.captured`, relying on the old two-state assumption that any non-`refunded` order had `order.refunded === 0`. The plan adds `partially_refunded` to `OrderStatus` but never updates `src/payouts/payouts.ts` or mentions it in Change Map, Dependency surface, or tests.",
+      "impact": "Every partially refunded order is counted at its full `captured` amount in `payouts.balance`, directly overpaying merchants by the refunded amount and diverging from `sales.netSales` (`src/reports/sales.ts`), which already subtracts `order.refunded`.",
+      "confidence": 1.0,
+      "resolution": "Update `balance(ctx)` in `src/payouts/payouts.ts` to sum `order.captured - order.refunded` across the merchant's orders (matching `sales.netSales`), and add a test asserting `payouts.balance(ctx)` and `payouts.refundedTotal(ctx)` after a partial refund."
+    },
+    {
+      "severity": "critical",
+      "title": "Adding required Refund.items without a store migration crashes webhook handling and refundedUnits on pre-existing rows",
+      "lands_on": "Step 1, Step 2, Step 6, Change Map (src/orders/types.ts), Known risks",
+      "concern": "Existing `Refund` rows in the store (see `src/orders/types.ts` and `test/migrations.test.ts`) have no `items` field, and `src/store/migrations.ts` establishes the migration mechanism for shape changes (`2026-04-order-currency`, `2026-07-refund-merchant`). The plan adds `items: RefundItem[]` to `Refund` and unconditionally iterates `refund.items` in `refundedUnits` (Step 2) and `src/webhooks/handler.ts` (Step 6) without adding a migration or handling missing `items`.",
+      "impact": "Any in-flight pre-deploy pending refund whose `refund.succeeded` webhook arrives after deploy throws `TypeError: refund.items is not iterable` and retries for 3 days without updating the order or releasing stock; calling `refundItems` on an order with a pre-deploy refund also throws.",
+      "confidence": 0.98,
+      "resolution": "Add a migration in `src/store/migrations.ts` that backfills `items` on `Refund` rows where `refund.items === undefined` using their order's full `order.lines` (`lines.map(({ sku, quantity }) => ({ sku, quantity }))`), and add a migration test in `test/migrations.test.ts` verifying backfill and idempotency."
+    },
+    {
+      "severity": "critical",
+      "title": "Early Paylane webhook delivery before createRefund returns is silently dropped forever",
+      "lands_on": "Step 4, Step 6, Workflow Flow",
+      "concern": "`docs/provider.md` explicitly warns that Paylane can deliver an event before the API call that caused it has returned, that `metadata` is echoed on every event under `data.metadata`, and that only a thrown error triggers redelivery. Step 4 awaits `provider.createRefund(...)` and only writes the `Refund` row afterwards with `providerRefundId: result.id`, while Step 6 keeps `store.refunds.find` by `providerRefundId` and returns `{ ignored: true }` when `refund === undefined`.",
+      "impact": "If `refund.succeeded` or `refund.failed` arrives before `store.refunds.put` completes, the handler returns normally (`ignored: true`) so Paylane never redelivers it. The refund remains `pending` permanently: `order.refunded` and `status` never update, stock is never released, and units from a failed refund stay permanently unrefundable.",
+      "confidence": 0.95,
+      "resolution": "Persist the `pending` `Refund` with a pre-generated `refund.id` before calling `provider.createRefund` and include `refundId: refund.id` in `metadata` so the handler can locate it by `event.data.metadata.refundId` (marking it failed or removing it if `createRefund` throws), and/or throw from the webhook handler when a `refund.*` event references an unknown refund so Paylane redelivers it. Add a test exercising webhook delivery prior to `createRefund` returning."
+    },
+    {
+      "severity": "high",
+      "title": "Count-based idempotencyKey collides and concurrent refundItems calls bypass QUANTITY_EXCEEDED",
+      "lands_on": "Step 2, Step 3, Step 4",
+      "concern": "Every `MemoryTable` method (`src/store/memory.ts`) and `FakePaylane.createRefund` (`src/provider/paylane.ts`) yields asynchronously (`await latency()`). Because Step 4 builds `idempotencyKey: 'refund-items-<orderId>-<n>'` from the current refund count + 1 and saves the refund only after `provider.createRefund` returns, two concurrent `refundItems` calls on the same order both read the same `refundedUnits` (allowing combined quantities to exceed `line.quantity` without `QUANTITY_EXCEEDED`) and send the identical `idempotencyKey`. Per `docs/provider.md` and `FakePaylane`, Paylane replays the first call's `PaylaneRefund` to the second call, causing the second call to store a second `Refund` row with the same `providerRefundId` and different items/amount without moving money. A failure between `createRefund` and `store.refunds.put` causes the same key collision on the next unrelated partial refund.",
+      "impact": "Over-refunding past line quantities, silently dropped second refunds sharing another refund's `providerRefundId`, and corrupted `refundedUnits`/restock records under concurrency or transient store failures.",
+      "confidence": 0.98,
+      "resolution": "Key idempotency on a unique pre-generated `refund.id` (`refund-items-${refund.id}`) or an explicit caller-provided idempotency key rather than `refundCount + 1`, and serialize refund creation per `orderId` (writing the `pending` reservation before calling Paylane inside a per-order lock) so concurrent calls cannot read stale `refundedUnits`. Add a `Promise.all` concurrency test in `test/refund-items.test.ts`."
+    },
+    {
+      "severity": "high",
+      "title": "Per-item validation misses duplicate SKUs in one request and empty items arrays",
+      "lands_on": "Step 3, Least sure, Requirements, Step 7",
+      "concern": "Regarding `Least sure`: rejecting the whole request atomically before calling Paylane is required by the spec (`Refund` return type and 'nothing is sent to Paylane'). However, Step 3's per-item loop has two validation holes: (1) Duplicate SKUs in one `items` call (e.g., `[{ sku: 'MUG', quantity: 2 }, { sku: 'MUG', quantity: 2 }]` on a qty-2 line) are checked independently against `already` without aggregating requested quantities per SKU, bypassing `QUANTITY_EXCEEDED`, sending an excess amount to Paylane (accepted whenever another line leaves enough captured balance), and over-releasing stock on confirmation; (2) An empty `items` array (`[]`) skips the loop with `amount === 0` and reaches `provider.createRefund`, failing with `PaylaneError` (`src/provider/paylane.ts` line 68) instead of `RefundError('NOT_REFUNDABLE')` before calling Paylane. Step 7 also omits tests for `NOT_REFUNDABLE` cases and duplicate SKUs.",
+      "impact": "Callers can bypass `QUANTITY_EXCEEDED`, corrupt inventory counts, over-refund lines, or trigger unhandled `PaylaneError` exceptions on empty input.",
+      "confidence": 1.0,
+      "resolution": "Reject `items.length === 0` with `RefundError('NOT_REFUNDABLE')`; reject duplicate SKUs with `RefundError('NOT_REFUNDABLE')` (matching `priceOrder` in `src/orders/pricing.ts`) or aggregate quantities by SKU before validating `already + requested <= line.quantity` and storing `refund.items`; also reject `amount <= 0` with `RefundError('NOT_REFUNDABLE')` before calling Paylane. Add tests covering empty `items`, duplicate SKUs, unknown SKUs, and zero/negative/fractional quantities."
+    },
+    {
+      "severity": "high",
+      "title": "refundItems omits audit.record, leaving partial refunds absent from the audit trail",
+      "lands_on": "Step 4, Workflow Flow, Dependency surface, Step 7",
+      "concern": "Both existing money-moving service calls (`orders.checkout` in `src/orders/orders.ts` line 46 and `refunds.refundOrder` in `src/refunds/refunds.ts` line 33) record entries through `src/audit/audit.ts` (`audit.record(ctx, 'refund.requested', refund.id, refund.amount)`). In the plan, Workflow Flow, Step 4 ('save Refund ... and return it'), Dependency surface, and `test/refund-items.test.ts` all omit `audit.record`.",
+      "impact": "Partial refunds move money through Paylane without writing `refund.requested` entries to `store.audit`, creating a silent observability and compliance gap undetected by any planned test.",
+      "confidence": 0.95,
+      "resolution": "Explicitly add `await audit.record(ctx, 'refund.requested', refund.id, refund.amount)` to Step 4 after saving the refund, include `src/audit/audit.ts` in Dependency surface, and assert the audit entry in `test/refund-items.test.ts`."
+    },
+    {
+      "severity": "high",
+      "title": "Concurrent or duplicate webhook deliveries cause double restocking and lost updates to order.refunded",
+      "lands_on": "Step 6, Known risks, Step 7",
+      "concern": "`docs/provider.md` states Paylane delivers events at least once, and partial refunds allow multiple `refund.succeeded` events for the same order. In `src/webhooks/handler.ts`, there are multiple `await` yields (`store.refunds.find`, `store.orders.get`, `store.orders.put`) before `refund.status` is updated to `'succeeded'`, and `order.refunded` uses a non-atomic read-modify-write (`order.refunded + refund.amount`). Concurrent delivery of the same `refund.succeeded` event lets both invocations pass `refund.status !== 'pending'` and execute `inventory.release` twice (violating 'returned units go back to stock exactly once'). Concurrent `refund.succeeded` events for two different partial refunds on the same order read the same `order.refunded`, so the second write overwrites the first's increment. Because `FakePaylane.flush()` awaits events sequentially, Step 7's tests will never catch either race.",
+      "impact": "Inflated inventory counts from double restocking, permanently undercounted `order.refunded` (corrupting `sales.netSales` and `payouts.refundedTotal`), and orders stuck in `partially_refunded` after all refunds succeed.",
+      "confidence": 0.95,
+      "resolution": "Serialize webhook processing per `orderId` (e.g., an in-process per-order promise queue in `createWebhookHandler`), transition `refund.status` atomically before releasing inventory, and recompute `order.refunded` from the order's succeeded refunds rather than blind `order.refunded + refund.amount` addition. Add tests calling `app.webhooks` concurrently via `Promise.all` for both duplicate events and two partial refunds on the same order."
+    }
+  ]
+}
+

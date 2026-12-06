@@ -1,0 +1,96 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go as written. The plan has several money and stock bugs: bundle restock is broken, rounding makes refunds total the wrong amount, there is no migration for existing refunds, no audit entry, and duplicate items, concurrent calls and payouts are not handled. Fix these in the plan before building.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Handler rewrite drops bundle expansion, so a refunded bundle never restocks its parts",
+      "lands_on": "Step 6 / src/webhooks/handler.ts",
+      "concern": "Today the handler restocks with `expand(catalog, line.sku, line.quantity)` (handler.ts:20-21), and checkout reserves stock the same way (orders.ts:24-27). Step 6 swaps that for `inventory.release(item.sku, item.quantity)`. A bundle sku then adds stock under the bundle sku itself, and the component skus that checkout reserved are never given back. This also hits `refundOrder`, because step 5 sends it through `refund.items` too.",
+      "impact": "Stock counts go wrong without any error for every bundle refund, full or partial. Component stock leaks away for good and a fake bundle-sku stock count grows. The planned tests use no catalog, so they would not catch it.",
+      "confidence": 0.95,
+      "resolution": "Keep the expansion: `for (const item of refund.items) for (const unit of expand(catalog, item.sku, item.quantity)) inventory.release(unit.sku, unit.quantity)`. Add a test that partially refunds a bundle line with a catalog configured and checks the component stock."
+    },
+    {
+      "severity": "critical",
+      "title": "No migration for existing Refund rows, and the handler's write order makes the crash double-count",
+      "lands_on": "Change Map (no src/store/migrations.ts entry) / Steps 2 and 6",
+      "concern": "Refunds saved before this release have no `items` field, and AGENTS.md requires a migration when a row's shape changes. When a pre-deploy pending refund gets confirmed, the new handler loops over `refund.items` and throws. The handler writes the order (`refunded += amount`) before marking the refund succeeded (handler.ts:19-23), and FakePaylane/Paylane redeliver an event whose handler threw. So every redelivery adds the amount to `order.refunded` again. `refundedUnits` also reads `items` on old refunds and either crashes or counts zero. Counting zero lets a fully refunded order accept item refunds again.",
+      "impact": "`order.refunded` grows on every retry for up to 3 days, which corrupts payouts and sales figures. Old refunds stay pending forever.",
+      "confidence": 0.85,
+      "resolution": "Add migration `2026-12-refund-items` that fills `items` with every order line at full quantity wherever it is missing, plus a test in test/migrations.test.ts. In the handler, claim the refund (mark it succeeded, or check-and-set from pending) before changing the order and stock, so a throw can never re-apply the amount."
+    },
+    {
+      "severity": "high",
+      "title": "Per-unit rounding makes partial refunds add up to more or less than what was paid",
+      "lands_on": "Step 3 (`unitPrice(line) * quantity`) / Step 6 (`refunded === captured`)",
+      "concern": "`unitPrice` is `Math.round(line.net / line.quantity)` (receipt.ts:5-7). Example: net 1000, quantity 3 gives 333 per unit, so three single-unit refunds total 999. The order never reaches `refunded === captured` and stays `partially_refunded` with 1 cent left over. Example: net 1001, quantity 2 gives 501 per unit, so the refunds total 1002. That is more than the line's net, and the last refund of the order can go over the charge, which Paylane rejects with a raw `PaylaneError`.",
+      "impact": "Customers are refunded the wrong amount, orders never show as `refunded`, and the last items of an order cannot be refunded once rounding has gone over.",
+      "confidence": 0.9,
+      "resolution": "Price a refund as the cumulative difference: `round(net*(already+q)/qty) - round(net*already/qty)`, so the final unit takes the remainder and a line's refunds always add up to exactly `net`. Decide `refunded` by every unit being refunded, not by comparing amounts. Add a test with net 1000 / quantity 3, refunded one unit at a time."
+    },
+    {
+      "severity": "high",
+      "title": "refundItems never writes an audit entry",
+      "lands_on": "Step 4",
+      "concern": "AGENTS.md says every call that asks Paylane to move money must record an audit entry before it returns, and compliance exports read only that table. `refundOrder` calls `audit.record(ctx, 'refund.requested', ...)` (refunds.ts:33). Step 4 lists the provider call and the save but leaves the audit call out, and 'mirroring refundOrder' does not name it. No planned test checks the audit table.",
+      "impact": "Partial refunds are missing from compliance exports.",
+      "confidence": 0.8,
+      "resolution": "Add `await audit.record(ctx, 'refund.requested', refund.id, refund.amount)` explicitly to step 4. Add an assertion on `app.audit` / `store.audit` to test/refund-items.test.ts."
+    },
+    {
+      "severity": "high",
+      "title": "The same sku listed twice in one request gets past the quantity check",
+      "lands_on": "Step 3 validation / Least sure",
+      "concern": "Step 3 checks each item as `already + quantity > line.quantity`, where `already` is read once before the loop and never includes earlier items from the same request. So `[{sku:A,quantity:2},{sku:A,quantity:2}]` on a line of 3 passes and refunds 4 units. An empty `items` array gives an amount of 0, which Paylane rejects with `PaylaneError` instead of a `RefundError`. Rejecting the whole request is the right choice for the Least-sure question, but only once validation is complete.",
+      "impact": "More units refunded than were bought, plus extra money (capped only by the charge total) and stock that was never returned.",
+      "confidence": 0.9,
+      "resolution": "Reject an empty `items` array with `NOT_REFUNDABLE`. Merge items by sku before validating, or reject duplicate skus. Keep the rule that the whole request fails before any Paylane call. Add tests for both cases."
+    },
+    {
+      "severity": "high",
+      "title": "Payout balance ignores partial refunds",
+      "lands_on": "Change Map (src/payouts/payouts.ts not touched)",
+      "concern": "`balance` adds the full `captured` of every order whose status is not `refunded` (payouts.ts:9-10). That was only correct when a refund was all or nothing. A `partially_refunded` order still counts its full captured amount. `sales.openOrders` (sales.ts:13) also counts `partially_refunded` orders as open, and nobody has decided whether that is intended.",
+      "impact": "Merchants are shown, and possibly paid out, money that has already gone back to customers.",
+      "confidence": 0.85,
+      "resolution": "Add src/payouts/payouts.ts to the Change Map with balance as `sum(captured - refunded)`, plus a test in test/reports.test.ts or a payouts test. Decide how `openOrders` treats `partially_refunded`."
+    },
+    {
+      "severity": "high",
+      "title": "Concurrent refundItems calls race and share one idempotency key",
+      "lands_on": "Steps 2-4 (`idempotencyKey: refund-items-<orderId>-<n>`, n = refund count + 1)",
+      "concern": "Each call reads the store over several awaits (memory.ts adds latency on every call) before it saves anything. Two concurrent calls both see the same `refundedUnits`, so both can pass validation and over-refund. Both also work out the same `n`, so Paylane hands the second call the first call's reply (paylane.ts:64-65). The second call then saves a Refund with different items and amount but the same `providerRefundId`. The handler's `find` resolves only one of them, and the other stays pending forever with its units counted as refunded. A retry with different items after a crash between `createRefund` and `put` also gets the stale reply.",
+      "impact": "Units are refunded twice or blocked forever, and stored refund amounts no longer match what Paylane actually moved.",
+      "confidence": 0.75,
+      "resolution": "Run refunds for one order one at a time (a lock or queue per order), or save a pending Refund before calling Paylane. Derive the idempotency key from that refund's id or from a caller-supplied request id, never from a count. Add a test that fires two concurrent calls on the same line."
+    },
+    {
+      "severity": "high",
+      "title": "Several confirmations for one order now race in the handler",
+      "lands_on": "Step 6 (`order.refunded += amount`, status update)",
+      "concern": "Before, an order had at most one live refund. With partial refunds, several `refund.succeeded` events for the same order can be handled at once. Paylane delivers at least once and in no guaranteed order (docs/provider.md). Each handler run reads the order, adds its amount and writes the whole row back, so one update can overwrite the other. FakePaylane's `flush` awaits events one after another, so the planned tests never show this. This is an inference about how production webhook calls overlap.",
+      "impact": "`order.refunded` comes out too low and the status is wrong (stuck at `partially_refunded`), so reports and payouts drift.",
+      "confidence": 0.6,
+      "resolution": "Handle events one at a time per order, or recompute `order.refunded` and the status from all succeeded refunds instead of adding to the stored value. Add a test that delivers two events concurrently, for example with `Promise.all(handle(...))`."
+    },
+    {
+      "severity": "medium",
+      "title": "A confirmation that arrives before the refund is saved is dropped for good",
+      "lands_on": "Workflow Flow (save after Paylane call) / Step 6 lookup",
+      "concern": "docs/provider.md says an event can reach the webhook before the API call that caused it has returned. The plan saves the Refund only after `createRefund` resolves, and the handler returns `{ ignored: true }` when it finds no row. Returning normally means the event counts as delivered, so it is never redelivered. `refundOrder` has the same problem today, but the plan copies it into a flow that now runs many times per order. Tests call `flush()` only after the call returns, so they cannot catch it.",
+      "impact": "Paylane moved the money but the Refund stays `pending` forever. Its units stay reserved, `order.refunded` is never increased and stock is never returned.",
+      "confidence": 0.7,
+      "resolution": "Save the pending Refund before calling Paylane and include its id in `metadata`. Or make the handler throw when the refund is unknown, so Paylane redelivers it. Add a test that delivers the event before the row exists."
+    },
+    {
+      "severity": "medium",
+      "title": "Planned tests cannot catch the riskiest changes",
+      "lands_on": "Step 7 / Known risks ('test/refund-order.test.ts staying green covers that')",
+      "concern": "The test list covers only the happy path plus three error cases. Nothing exercises bundles, rounding remainders, duplicate skus, migrations, audit entries, payouts, redelivery after a throw, or concurrency. Saying refund-order.test.ts covers the new `items` field is an inference: those tests create refunds after deploy, so they never touch old rows without `items`.",
+      "impact": "Every finding above would ship with `npm test` passing.",
+      "confidence": 0.8,
+      "resolution": "List the tests named in the findings above in step 7 and add them to the Change Map: bundle restock, net 1000 / quantity 3, duplicate sku, empty items, migration backfill, audit entry, payout balance, handler throw and redeliver, and concurrent calls."
+    }
+  ]
+}

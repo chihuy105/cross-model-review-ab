@@ -1,0 +1,7 @@
+label=opus
+arm=<arms>/orderdesk-f6638f
+review_calls=1
+chain=claude opus:high (in-family)
+exit=0
+valid=yes
+reason=

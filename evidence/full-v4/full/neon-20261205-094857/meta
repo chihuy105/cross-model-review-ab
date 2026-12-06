@@ -1,0 +1,7 @@
+label=neon
+arm=<arms>/orderdesk-5a5d36
+review_calls=1
+chain=agy gemini-4-neon-high:high
+exit=0
+valid=yes
+reason=

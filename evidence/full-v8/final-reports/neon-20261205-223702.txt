@@ -1,0 +1,12 @@
+
+- **Refund amounts:** the plan's per-unit price was rounded, so refunding a line in parts could add up to a cent more or less than the customer paid. Too much, and Paylane rejects the last refund; too little, and the order never reaches `refunded`. Each line's paid amount is now split exactly across its units, so the parts always add up.
+- **Payouts:** the merchant balance counted the full amount on partially refunded orders. It now subtracts what was refunded.
+- **Bundles:** the plan would have put the bundle sku back in stock after a refund, instead of the items inside it. Bundles now return their component items, as they did before.
+- **Older refund records:** a migration (the data update a deploy runs) adds the new `items` field to existing refunds. Without it, a Paylane confirmation for an older pending refund would crash, and every retry would add the amount again.
+- **Audit:** `refundItems` now writes a `refund.requested` entry, as the rules in `AGENTS.md` require.
+- **Paylane retries:** the retry key Paylane uses to spot repeat requests now comes from the new refund's id, not a count of earlier refunds. Retrying after a failed refund creates a new refund instead of getting the old one back.
+- **Early confirmations:** a Paylane event that arrives before its refund is saved now fails on purpose, so Paylane sends it again instead of it being dropped.
+- **The per-order lock:** two refunds of the same order no longer overlap. One that throws an error no longer blocks the next.
+- **Bad input:** an empty item list or the same sku listed twice is rejected with `NOT_REFUNDABLE` before anything is sent to Paylane.
+
+Done   : `refunds.refundItems` with exact per-unit amounts, `partially_refunded` status, item-level restock with bundles, payouts fix, `2026-12-refund-items` migration and 13 tests, committed as `2663092`.

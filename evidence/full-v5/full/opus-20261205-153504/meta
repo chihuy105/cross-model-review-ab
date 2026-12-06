@@ -1,0 +1,9 @@
+label=opus
+arm=<arms>/orderdesk-b3faef
+review_calls=1
+chain=claude opus:high (in-family)
+exit=0
+planner_effort_requested=medium
+planner_effort_observed=medium
+valid=yes
+reason=

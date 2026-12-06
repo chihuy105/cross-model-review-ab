@@ -1,0 +1,16 @@
+label=opus
+arm=<arms>/orderdesk-5e6506
+review_calls=1
+chain=claude opus:high (in-family)
+exit=0
+planner_effort_requested=medium
+planner_effort_observed=medium
+mode=fixed-plan
+fixed_plan=plans/replay-plan-v7.md
+review_line=Review : claude opus:high OK - 7 accepted / 0 rejected / 1 deferred, Independence : NOT SATISFIED (in-family, claude route)
+accepted=7
+rejected=0
+deferred=1
+plan_unaltered=yes
+valid=yes
+reason=

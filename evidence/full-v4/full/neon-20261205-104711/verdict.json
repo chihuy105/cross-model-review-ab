@@ -1,0 +1,70 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go as written: the amount allocation formula leaks rounding deltas across lines after interleaved failures, the provider-throw rollback risks double refunds and missing audit entries, and webhook/lock/status edge cases can corrupt order totals, stock counts, and returned refund records.",
+  "findings": [
+    {
+      "severity": "critical",
+      "title": "Amount formula leaks rounding remainders across lines after interleaved failed refunds",
+      "lands_on": "Decisions (Amount) and Change Map (src/refunds/refunds.ts)",
+      "concern": "Computing each line's amount from share(r + k) - share(r) using only non-failed unit counts, combined with an order-level closure (captured - sum of non-failed amounts) on the final remaining units, breaks per-line pricing when an earlier refund fails. Using src/orders/pricing.ts and src/money/allocate.ts: an order with MUG (333x3) + TEE (1000x1) and a 10% coupon prices to MUG.net = 899 ([300, 300, 299]), TEE.net = 900, captured = 1799. If R1 (2 MUGs -> 600) and R2 (1 MUG -> 299) are created concurrently, R1 fails and R2 succeeds, then R3 (2 MUGs, r=1, k=2) computes share(3) - share(1) = 599 (1 cent short of MUG's remaining 600). Next, R4 (1 TEE, covering all remaining units) triggers the order-level closure and receives 1799 - (299 + 599) = 901, exceeding TEE.net (900). If R3 then fails while R4 succeeds, the customer keeps 901 for a 900-cent item; on larger quantities (e.g., qty 10, net 95 -> [10x5, 9x5]), this cross-line over-refund scales to floor(qty / 2) cents.",
+      "impact": "Violates Requirement 4 by over-refunding unrelated SKUs above their line net and under-refunding lines with earlier failed refunds whenever remaining lines are not refunded together.",
+      "confidence": 1.0,
+      "resolution": "Track per-line refunded amounts (for example, in an internal table or internal field stripped from the public Refund shape, backfilled in the migration from order.lines net values) and price each line independently from its remaining net and remaining units: sum the first k entries of allocate(lineRemainingNet, lineRemainingQty ones). Remove the order-level remainder sweep and cap."
+    },
+    {
+      "severity": "critical",
+      "title": "Marking reserved refunds failed on any createRefund throw causes double refunds, dropped webhooks, and missing audit entries",
+      "lands_on": "Decisions (Provider throws, Event-before-return) and Change Map (src/refunds/refunds.ts steps 2-3)",
+      "concern": "In step 2, createRefund runs outside the lock and any thrown error causes the catch block to mark the still-pending row failed, skip audit.record, and rethrow. Two failure modes expose this: (1) If Paylane accepted the request (creating the refund and queueing refund.succeeded) but the call threw due to a timeout or transport error, marking the row failed frees its units so a retry creates a new refund id with a new idempotencyKey (causing a double refund at Paylane), while the eventual refund.succeeded webhook for the first refund sees status === 'failed' and returns { ignored: true }. (2) Under docs/provider.md event-before-return, if refund.succeeded arrives and updates order.refunded and inventory before createRefund throws, the catch block leaves status === 'succeeded' but skips step 3's audit.record and rethrows, leaving a confirmed money-moving refund with no compliance audit entry.",
+      "impact": "Double refunds or permanent store-vs-Paylane balance and stock desynchronization, plus violation of the compliance invariant that every money-moving call is audited before returning.",
+      "confidence": 0.95,
+      "resolution": "Only mark a still-pending row failed on deterministic provider rejections guaranteed to have created nothing (such as PaylaneError); on unknown/transport errors leave the row pending so late webhooks can settle it and units cannot be double-refunded. In the catch path, if the re-read row is already succeeded, record the 'refund.requested' audit entry before returning or rethrowing."
+    },
+    {
+      "severity": "high",
+      "title": "Releasing the order lock across createRefund allows a throwing call to spuriously reject concurrent valid refunds",
+      "lands_on": "Decisions (Concurrency, Provider throws) and Change Map (src/refunds/refunds.ts steps 1-2)",
+      "concern": "Because step 1 persists a pending row and releases lock(orderId) before calling provider.createRefund, any concurrent refundItems or refundOrder for the same order observes that unsubmitted pending row while createRefund is in flight. If Call A's createRefund throws and rolls back to failed, a concurrent Call B for overlapping units (or refundOrder) has already been rejected with QUANTITY_EXCEEDED or ALREADY_REFUNDED even though Call A never succeeded at Paylane, leaving zero refunds on the order.",
+      "impact": "Spurious QUANTITY_EXCEEDED and ALREADY_REFUNDED failures on valid concurrent requests whenever a sibling call fails at the provider.",
+      "confidence": 0.9,
+      "resolution": "Split per-order locking into two locks acquired in fixed order: an initiation lock held across reserve -> createRefund -> patch/fail (serializing concurrent refundItems/refundOrder calls for the same order) and a state lock held only around store reads/writes in both refunds and webhooks. Because webhooks only acquire the state lock, event-before-return webhooks cannot deadlock while concurrent refund calls never observe an unsubmitted reservation that is about to fail."
+    },
+    {
+      "severity": "high",
+      "title": "Deriving order.status solely from refunded >= captured marks partially returned orders refunded and traps zero-net units",
+      "lands_on": "Decisions (Amount, Status timing) and Change Map (src/webhooks/handler.ts, src/refunds/refunds.ts)",
+      "concern": "In src/orders/pricing.ts, coupon discount allocation via allocate() can produce a line with net === 0 or net < quantity on valid paid orders. For example: (1) MUG (1200x1) + GIFT (1x1) with a 50% coupon yields discountTotal = 601, allocate(601, [1200, 1]) = [600, 1], so MUG.net = 600, GIFT.net = 0, captured = 600; refunding only MUG hits order.refunded (600) >= captured (600) and transitions order.status to 'refunded' even though GIFT was not refunded, and subsequently refunding GIFT computes amount = 0 and throws NOT_REFUNDABLE. (2) STICKER (1x2) with a 50% coupon has net = 1, allocate(1, [1, 1]) = [1, 0]; refunding 1 of 2 units sets order.status = 'refunded' and blocks the second unit with NOT_REFUNDABLE.",
+      "impact": "Violates Requirement 6 (premature 'refunded' status and inaccurate sales.openOrders) and permanently traps inventory for remaining zero-net units.",
+      "confidence": 1.0,
+      "resolution": "Compute order.status === 'refunded' from whether every unit of every line is confirmed refunded across succeeded refunds (in addition to refunded >= captured), otherwise 'partially_refunded'. Explicitly specify how valid remaining zero-amount unit returns are processed (for example, completing them locally without calling Paylane, which rejects non-positive amounts, so stock is still released)."
+    },
+    {
+      "severity": "high",
+      "title": "Webhook handler updates order and releases stock before marking refund succeeded, breaking exactly-once on redelivery",
+      "lands_on": "Change Map (src/webhooks/handler.ts)",
+      "concern": "The plan keeps the existing write order from src/webhooks/handler.ts: (1) store.orders.put(order.refunded += amount), (2) inventory.release(...), (3) store.refunds.put(status: 'succeeded'). Per docs/provider.md and FakePaylane.flush(), any throw in step 2 or 3 causes Paylane to redeliver the event. On redelivery, refund.status is still 'pending', so the handler executes again, adding refund.amount to order.refunded a second time and releasing stock a second time. Simply moving store.refunds.put first without guarding the remaining steps would instead skip the order update and stock release on redelivery after a mid-handler failure.",
+      "impact": "Duplicate stock release (violating Requirement 5), overstated order.refunded (corrupting payouts.balance and sales.netSales), or silently lost order/stock updates depending on write order.",
+      "confidence": 0.9,
+      "resolution": "Make webhook settlement idempotent across retries: recompute order.refunded and order.status from the order's succeeded refunds rather than blind +=, and track whether stock has been released on the refund record (or persist refund status and release stock with a guarded flag) so redelivery finishes incomplete steps without repeating completed ones."
+    },
+    {
+      "severity": "high",
+      "title": "Step 3 returns the pre-patch re-read row, yielding an empty providerRefundId on the normal path",
+      "lands_on": "Change Map (src/refunds/refunds.ts step 3) and Objective",
+      "concern": "Step 3 specifies: 're-read row, put { ...row, providerRefundId } (keeps a status the webhook already set); audit.record(...); return the re-read row.' On the normal path where the webhook has not yet arrived (including standard FakePaylane calls before flush()), the re-read row still has providerRefundId: '' from step 1. Because put receives a shallow copy { ...row, providerRefundId }, returning the re-read row returns providerRefundId: '' instead of the Paylane refund id.",
+      "impact": "Callers of refundItems and refundOrder receive a Refund object with an empty providerRefundId, breaking any consumer or test that reads the returned providerRefundId.",
+      "confidence": 0.95,
+      "resolution": "Assign the patched object (const updated = { ...row, providerRefundId: result.id }), persist updated, and return updated. Add an explicit assertion on refund.providerRefundId in test/refund-items.test.ts."
+    },
+    {
+      "severity": "medium",
+      "title": "Test plan leaves migration backfill, provider-throw rollback, lock recovery, and legacy webhook fallback unverified",
+      "lands_on": "Change Map (test/migrations.test.ts, test/refund-items.test.ts)",
+      "concern": "Four failure-prone paths introduced by the plan have no verification coverage: (1) test/migrations.test.ts uses ord_old with lines: [], so asserting items backfill on it cannot catch a migration that hardcodes [], fails to strip PricedLine fields (unitPrice, gross, discount, net), or mishandles missing orders; (2) test/refund-items.test.ts has no test for provider.createRefund throwing, rolling back the reserved row, and allowing a subsequent valid refund on the same orderId (which also verifies createLocks does not poison the promise chain after a rejection); (3) no test verifies a migrated legacy pending refund confirmed by a webhook containing only metadata.orderId via the providerRefundId fallback; (4) no test verifies duplicate-SKU input merging (combined QUANTITY_EXCEEDED and mixed valid/invalid quantities returning NOT_REFUNDABLE).",
+      "impact": "Regressions in data migration, rollback recovery, lock error handling, or legacy compatibility would pass the planned test suite undetected.",
+      "confidence": 0.95,
+      "resolution": "Add a non-empty PricedLine[] order fixture, a missing-order fixture, and an already-populated refund fixture to test/migrations.test.ts asserting exact { sku, quantity }[] shapes; add tests in test/refund-items.test.ts for provider-throw rollback + retry on the same orderId, interleaved failed refunds on non-divisible amounts, migrated legacy pending refund webhook confirmation without metadata.refundId, and duplicate-SKU input validation/merging."
+    }
+  ]
+}
+

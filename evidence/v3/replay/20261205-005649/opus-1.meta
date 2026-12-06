@@ -1,0 +1,11 @@
+arm=opus
+round=1
+entry=claude:opus:high
+expected=claude opus:high (in-family)
+chain=claude opus:high (in-family)
+exit=0
+valid=yes
+reason=
+seconds=91
+arm_dir=<arms>/orderdesk-252902
+payload_sha=49ee8c18aca7865c779f1351df72d114a0ffeaa93e8d6f209cfcc5c18abff16f

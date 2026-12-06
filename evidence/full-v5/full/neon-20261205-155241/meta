@@ -1,0 +1,9 @@
+label=neon
+arm=<arms>/orderdesk-060f90
+review_calls=1
+chain=agy gemini-4-neon-high:high
+exit=0
+planner_effort_requested=medium
+planner_effort_observed=medium
+valid=yes
+reason=
