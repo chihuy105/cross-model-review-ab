@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go. A single request can exceed the refundable quantity, and a Paylane timeout can leave money refunded without a matching local record.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Duplicate SKUs bypass the quantity limit",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Each entry is checked against the same previously refunded quantity. With three units left, two entries requesting two units of the same SKU each pass validation and produce a refund for four units. The step also lets an empty list reach Paylane with a zero amount.",
+      "impact": "The customer can receive more than they paid for the available units, and confirmation can put excess units back into stock.",
+      "confidence": 0.99,
+      "resolution": "Validate each entry, reject an empty request, then aggregate quantities by SKU before checking availability and calculating the amount. Keep rejection request-wide because the quantity requirement forbids any Paylane call when a limit is exceeded. Test duplicate SKUs and mixed valid and invalid entries, asserting zero provider calls on rejection."
+    },
+    {
+      "severity": "high",
+      "title": "A Paylane timeout leaves the refund outcome unresolved",
+      "lands_on": "Step 4 and Known risks",
+      "concern": "Paylane can accept a refund before the call times out or the local save fails. The plan leaves no local reservation in either case, so the next request can reuse the same count-derived key with different items or a different amount. The outcome then depends on Paylane's behavior for a reused key with changed parameters, which the plan does not establish.",
+      "impact": "Money can move without a matching local refund, or a subsequent request can be rejected or associated with the wrong provider refund.",
+      "confidence": 0.98,
+      "resolution": "Record a refund intent with fixed items, amount, and a stable key before calling Paylane. Reserve its units while the provider outcome is unknown, reconcile using the original key and parameters, and release the reservation after a definitive failure. Test a timeout after provider acceptance and a failure to save the provider result."
+    },
+    {
+      "severity": "high",
+      "title": "A rounded unit price can lose or overpay part of a coupon-adjusted refund",
+      "lands_on": "Price per unit decision and Step 3",
+      "concern": "Multiplying one unit price by quantity assumes the charged line total divides evenly in minor units. If three units cost 1,000 cents after a coupon, three identical integer unit refunds cannot sum to 1,000 cents. The plan gives no evidence that pricing rules rule out this case.",
+      "impact": "Refunding every unit across separate requests can return too much or too little money.",
+      "confidence": 0.95,
+      "resolution": "Base refunds on the original charged line total and specify how remainder cents are assigned to units. Track those allocations through pending refunds and release them on failure so the total across successful refunds equals the original line total. Test a non-divisible discounted line split across several refunds."
+    },
+    {
+      "severity": "high",
+      "title": "A replay can repeat part of a successful refund",
+      "lands_on": "Step 6 and Known risks",
+      "concern": "The pending-only guard protects a completed handler run. If one stock release succeeds and a later update fails, the refund can remain pending and a replay can release the same units again. A process crash is unnecessary if an operation can fail while the in-memory state survives. The plan does not establish whether those operations can fail.",
+      "impact": "Inventory can be overstated or the order's refunded amount can disagree with the provider outcome.",
+      "confidence": 0.87,
+      "resolution": "Apply inventory, order totals, and refund status in one all-or-nothing store operation, or make each effect idempotent by refund ID. Inject a failure after the first effect and verify that replay converges to one stock release and one increase in the refunded amount."
+    },
+    {
+      "severity": "high",
+      "title": "The full-refund path has no explicit guard for partial refunds",
+      "lands_on": "Step 5 and the ALREADY_REFUNDED requirement",
+      "concern": "Step 5 leaves the existing full-refund flow in place without establishing what triggers ALREADY_REFUNDED. If that guard checks a terminal order status or a confirmed amount, a pending partial refund can leave the order eligible for a full refund. The existing guard is unknown from the plan text.",
+      "impact": "A full refund can reach Paylane while a partial refund is already in flight, violating the required error behavior and risking duplicate reimbursement.",
+      "confidence": 0.82,
+      "resolution": "Make the existing-refund check explicit under the shared order lock and apply the required ALREADY_REFUNDED rule to the relevant refund statuses, including pending partial refunds. Test full-refund attempts after pending and successful partial refunds and assert that neither reaches Paylane."
+    },
+    {
+      "severity": "medium",
+      "title": "Reaching the captured amount does not prove all units were returned",
+      "lands_on": "Step 6 and the order status requirement",
+      "concern": "If a coupon can reduce a line or unit to zero, the positive-price units can exhaust the captured amount while zero-price units are still outstanding. Step 6 would mark the order refunded at that point. The plan also leaves the zero-amount return path undefined.",
+      "impact": "The order can appear fully refunded while some units still need to be returned and restocked.",
+      "confidence": 0.91,
+      "resolution": "Determine full-refund status from successfully returned quantities and check the money total separately. Specify how zero-amount returns complete when Paylane requires a positive amount. Test an order with both paid and zero-price units, refunding the paid units first."
+    },
+    {
+      "severity": "medium",
+      "title": "Webhook serialization depends on unverified event metadata",
+      "lands_on": "Steps 4 and 6",
+      "concern": "Refund requests lock by the stored order ID, while webhooks lock by event metadata and then select the refund by provider refund ID. The plan does not establish that every success and failure event, including events for existing full refunds, carries the same order ID. A missing or mismatched value can bypass the intended lock or prevent processing, depending on the implementation.",
+      "impact": "A confirmation can be lost while the refund record is being saved, or events for the same order can run under different locks.",
+      "confidence": 0.83,
+      "resolution": "Establish the metadata contract for both event types and legacy refunds, and validate that the event order ID matches the stored refund. Define how early events and events without usable metadata are retained and retried under the canonical order lock. Test those cases alongside the normal confirmation flow."
+    }
+  ]
+}

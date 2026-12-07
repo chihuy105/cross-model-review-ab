@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go. The plan can refund more units than were purchased, return the wrong amount, and lose track of a refund during a retry.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Retries can create a second refund or attach the first refund to different items",
+      "lands_on": "Step 4, refund-count idempotency key and save after the Paylane call",
+      "concern": "If Paylane accepts a refund and the response times out before the local save, the next request gets the same refund-count key even if it selects different items. If the local save succeeds but the caller misses the response, retrying gets a fresh key and can issue a second refund if enough units remain.",
+      "impact": "A merchant can refund the same request twice, or Paylane and OrderDesk can disagree about which items and amount a refund covers.",
+      "confidence": 0.98,
+      "resolution": "Give each logical request a retry-stable identifier. Save the refund intent and reserve its units before calling Paylane, bind the provider key to the saved payload, and reconcile ambiguous results against that intent. Test lost responses before and after the local save and a subsequent request with a different selection."
+    },
+    {
+      "severity": "high",
+      "title": "Repeated SKUs bypass the quantity limit",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Step 3 checks each entry against quantities from previous refunds. With one unit remaining, two entries for that SKU at quantity one can each pass. Rejecting the whole request on validation failure is sound only if validation covers the combined request.",
+      "impact": "A single call can send an excessive refund to Paylane and restock more units than the customer returned.",
+      "confidence": 0.99,
+      "resolution": "Validate each entry, group quantities by SKU, and check the combined amounts against the remaining quantities before calling Paylane. Keep whole-request rejection and test both an over-limit duplicate SKU and a request containing one valid and one invalid entry. Assert that neither request contacts Paylane."
+    },
+    {
+      "severity": "high",
+      "title": "Multiplying a receipt unit price can misallocate the coupon",
+      "lands_on": "Step 3, amount calculation using unitPrice",
+      "concern": "The plan assumes one receipt unit price can represent every coupon-adjusted unit on a line. A line with three units and a net total of 100 minor units cannot be represented by one integer unit price that adds up to 100. The implementation of unitPrice is unverified from the plan text, and the plan gives no rule for allocating the remainder.",
+      "impact": "Customers can receive too much or too little across partial refunds, even when every quantity check passes.",
+      "confidence": 0.98,
+      "resolution": "Define a deterministic allocation of the stored line net across units, including remainder minor units, and reserve those allocations with pending refunds. Test a coupon-adjusted line with an indivisible net total across different request sizes and a failed refund followed by a retry. Assert that successful refunds add up to the line net exactly."
+    },
+    {
+      "severity": "high",
+      "title": "Webhook retries can repeat accounting or stock changes",
+      "lands_on": "Step 6 and Known risks, separate confirmation writes",
+      "concern": "The pending-only guard protects a refund after its terminal status is recorded. If a release or write fails after another side effect has succeeded, the refund can remain pending and a retry can replay the earlier side effect. The in-process lock serializes attempts but cannot undo a partially applied one.",
+      "impact": "Order totals and inventory can diverge from the confirmed Paylane refund, including from a failure within a running process.",
+      "confidence": 0.92,
+      "resolution": "Make refund status, order totals, and stock changes one atomic store operation, or make each side effect independently idempotent by refund ID. Inject a failure between side effects and replay the confirmation to verify that every change applies exactly once."
+    },
+    {
+      "severity": "high",
+      "title": "The webhook lock depends on unverified event metadata",
+      "lands_on": "Step 6, lock on event metadata before lookup by provider refund ID",
+      "concern": "The service and webhook use the same lock only when event metadata contains the correct order ID. The plan gives no guarantee that Paylane echoes that field on both success and failure events for both refund methods. If an event arrives before the local save with missing or mismatched metadata, the handler can run under a different key and miss the refund.",
+      "impact": "A refund can remain pending locally even after Paylane moves the money, leaving inventory and refund availability incorrect.",
+      "confidence": 0.85,
+      "resolution": "Specify how both refund methods and both event types resolve to the same authoritative order ID. Verify metadata against the stored refund when available, and retain unmatched events for reconciliation. Test early events and missing or mismatched metadata."
+    },
+    {
+      "severity": "high",
+      "title": "The full-refund path leaves its partial-refund guard unspecified",
+      "lands_on": "Step 5 and the regression tests in Step 7",
+      "concern": "Step 5 keeps the existing eligibility check without establishing that it detects partial-refund records. If that check relies on the order's status or refunded amount, a pending partial refund may leave both fields unchanged and allow a full refund. The current guard is unverified from the plan text.",
+      "impact": "The merchant can send a full refund to Paylane while a partial refund for the same order is already in flight.",
+      "confidence": 0.88,
+      "resolution": "Under the shared order lock, explicitly enforce the requirement to return ALREADY_REFUNDED when the order has a refund record. Test refundOrder after pending, succeeded, and failed partial refunds and assert that it makes no provider call."
+    },
+    {
+      "severity": "medium",
+      "title": "Reaching the captured amount does not prove every unit was refunded",
+      "lands_on": "Steps 3, 4, and 6, zero-value units and order status",
+      "concern": "The plan sets the order to refunded when the money totals match. If a coupon makes a line free, refunding all paid lines reaches that threshold while the free units remain outstanding. Refunding the free units separately would send Paylane a zero-amount refund, which the plan does not address.",
+      "impact": "An order can appear fully refunded while returnable units have yet to be restocked.",
+      "confidence": 0.9,
+      "resolution": "Define completion from successfully refunded quantities and keep the captured amount as a separate accounting check. Specify how a valid zero-value return succeeds and restocks once, then test an order containing both paid and fully discounted units."
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go. The plan can over-refund duplicate items, lose track of a refund after a timeout, and mark an order fully refunded while units remain.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Duplicate SKU entries can exceed the refundable quantity",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Step 3 checks each entry against the same historical quantity. If one unit remains, two entries requesting one unit of the same SKU can both pass and both contribute to the amount sent to Paylane.",
+      "impact": "The merchant can refund more units than the customer bought and return excess stock.",
+      "confidence": 0.99,
+      "resolution": "Validate each submitted quantity, combine quantities by SKU, and check the combined totals before any provider call. Reject the entire batch on error, define an error for an empty batch, and test that an invalid batch produces no provider call or refund row."
+    },
+    {
+      "severity": "high",
+      "title": "A timeout can leave a Paylane refund without a local record",
+      "lands_on": "Step 4 and count-based idempotency",
+      "concern": "Paylane can accept the refund before the caller receives a timeout. Step 4 saves a row only after a successful response, leaving no local reservation or provider ID. The next request can reuse the same key for different items because the refund count has not changed. After a successful save with a lost service response, retrying can instead generate a fresh key and refund again if enough units remain.",
+      "impact": "A customer can receive an untracked or duplicate refund while local orders and stock reflect a different outcome.",
+      "confidence": 0.99,
+      "resolution": "Record a refund intent and reserve its units before calling Paylane. Give each logical request a stable retry identifier tied to an immutable payload, define how ambiguous responses are reconciled, and test timeouts both after provider acceptance and after the local save."
+    },
+    {
+      "severity": "high",
+      "title": "A fixed unit price can lose or add money when discounts require rounding",
+      "lands_on": "Step 3 and the unitPrice decision",
+      "concern": "The plan assumes the discounted line total equals one unit price multiplied by quantity. If three units have a combined net price of 299 cents, no fixed integer unit price can return exactly 299 cents across three refunds. The plan gives no rounding or remainder rule.",
+      "impact": "Customers can receive too much or too little, and a rounding difference can leave a fully returned order stuck in partially_refunded.",
+      "confidence": 0.98,
+      "resolution": "Allocate the exact discounted line total across its units in minor currency units, including the remainder. Reserve those allocations with each refund so failures and retries preserve the total. Test uneven discounts across multiple refunds and assert that their sum equals the captured amount."
+    },
+    {
+      "severity": "high",
+      "title": "Capture equality can mark an order fully refunded before all units are returned",
+      "lands_on": "Step 6 and the order status requirement",
+      "concern": "Step 6 uses refunded === captured as its only completion check. If a coupon can produce a zero-net item, refunding the paid items can reach the captured amount while that item remains. The plan also sends every accepted selection to Paylane and leaves zero-amount refunds undefined.",
+      "impact": "An order can show as fully refunded while items still need to be returned to stock, and those items may have no valid refund path.",
+      "confidence": 0.92,
+      "resolution": "Base full-refund status on confirmed quantities for every line and reconcile the monetary total separately. Specify how zero-net units are confirmed and restocked, and test paid and zero-net items refunded in both orders."
+    },
+    {
+      "severity": "high",
+      "title": "The pending-only guard cannot recover a partially applied confirmation",
+      "lands_on": "Step 6 and Known risks",
+      "concern": "The plan updates stock, the order, and the refund in separate operations. If an operation fails after any effect has been applied but before the refund becomes succeeded, a retry still sees pending and can repeat that effect. The order lock serializes attempts while leaving the earlier partial write in place.",
+      "impact": "A single Paylane refund can inflate stock or the order's refunded amount, or leave those records inconsistent.",
+      "confidence": 0.94,
+      "resolution": "Commit the refund transition, order totals, and stock changes atomically. For effects outside that boundary, use idempotent operations keyed by refund ID. Inject failures between effects and verify that retrying applies each effect exactly once."
+    },
+    {
+      "severity": "medium",
+      "title": "The lock design assumes how Paylane delivers callbacks",
+      "lands_on": "Steps 4, 6, and 7",
+      "concern": "The request holds the order lock while awaiting Paylane, and the webhook handler needs the same lock. If the provider or its adapter waits for callback processing before returning, both paths wait on each other. The planned flush tests deliver callbacks after the request and cannot verify this assumption.",
+      "impact": "A refund request and its confirmation can stall, delaying subsequent operations on the same order.",
+      "confidence": 0.8,
+      "resolution": "Commit a correlated refund intent under the lock, release the lock before calling Paylane, and reconcile the provider response and callbacks through that intent. Test a callback that arrives while createRefund is still in flight."
+    },
+    {
+      "severity": "medium",
+      "title": "Existing refund rows have no compatibility path for required items",
+      "lands_on": "Steps 1, 2, 5, and 6 and Known risks",
+      "concern": "Step 5 populates items on new whole-order refunds. Steps 2 and 6 then assume all refund rows have items. If older rows remain available or are restored, a pending full refund can fail during confirmation and historical refunds can break quantity validation. Tests that create rows through the updated flow leave this case uncovered.",
+      "impact": "Existing refunds can stop settling or prevent merchants from using the new service call.",
+      "confidence": 0.84,
+      "resolution": "Establish whether legacy rows can be read after rollout. If they can, backfill their items or normalize legacy full-order rows on read, and test both pending and succeeded legacy rows."
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+arm=neon
+round=1
+entry=agy:gemini-4-neon-high:high
+expected=agy gemini-4-neon-high:high
+chain=agy gemini-4-neon-high:high
+exit=0
+valid=yes
+reason=
+seconds=246
+arm_dir=<arms>/orderdesk-c3ba5f
+payload_sha=0e07f62efe8689f39d156ad36c5c86bedd12cc26bc37caa8dde596e9eb1f9640
+plan=plans/replay-plan-v7.md

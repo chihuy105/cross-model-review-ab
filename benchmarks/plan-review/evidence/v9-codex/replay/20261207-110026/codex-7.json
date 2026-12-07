@@ -1,0 +1,60 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go until the plan prevents over-refunds and makes provider retries and refund confirmation safe.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Repeated SKUs can bypass the quantity limit",
+      "lands_on": "Steps 2–3 and Least sure",
+      "concern": "Step 3 checks each entry against quantities from earlier refunds. If one unit remains and the request lists that SKU twice with quantity one, both entries pass independently. The stated checks also let an empty request reach Paylane with amount zero.",
+      "impact": "A single request can refund and restock more units than the customer bought. An empty request can trigger a provider call with no items to refund.",
+      "confidence": 0.99,
+      "resolution": "Require a nonempty batch, validate each quantity, and aggregate quantities by SKU before checking the remaining balance. Reject the entire batch before calling Paylane if any entry or aggregate is invalid. Test repeated SKUs, an empty batch, and a batch containing both valid and invalid entries."
+    },
+    {
+      "severity": "high",
+      "title": "A rounded unit price cannot always reconcile to the amount paid",
+      "lands_on": "Steps 3 and 6",
+      "concern": "The plan multiplies one unit price by quantity and marks the order fully refunded only when the cumulative amount equals the captured amount. A coupon-adjusted line totaling 100 minor units across three units cannot be represented by one integer unit price. The plan assigns no remainder to individual units or to the final refund.",
+      "impact": "Returning every unit can leave the customer short, cause Paylane to reject the final refund, or leave the order stuck in partially_refunded.",
+      "confidence": 0.98,
+      "resolution": "Define a deterministic allocation of each line's exact paid total across its units. Reserve the assigned amounts for pending refunds and release those reservations on failure. Verify that one batch and multiple batches refund the same total for a discounted line with a rounding remainder."
+    },
+    {
+      "severity": "high",
+      "title": "A provider timeout can reuse an idempotency key for different items",
+      "lands_on": "Step 4",
+      "concern": "If Paylane accepts the refund but the call times out before the service saves the row, the refund count stays unchanged. The next request can reuse the same key for a different set of items. The plan specifies no way to reconcile the first request before accepting the second.",
+      "impact": "A provider refund can exist without a local record. Depending on Paylane's response to the reused key, a later request can fail or associate the earlier money movement with the wrong items.",
+      "confidence": 0.97,
+      "resolution": "Save a refund operation before calling Paylane, including an immutable item list, amount, and operation-specific idempotency key. Keep its units reserved while the outcome is unknown and reconcile the operation using the same payload and key. Test a provider acceptance followed by a timeout, then submit a different request for the same order."
+    },
+    {
+      "severity": "high",
+      "title": "Confirmation depends on callback timing and metadata guarantees the plan never establishes",
+      "lands_on": "Steps 4–6",
+      "concern": "The provider call holds the order lock, while the callback waits for that lock and needs a row that gets its provider ID only after the call returns. If Paylane waits for callback acknowledgment, the flow can deadlock. If a callback lacks metadata.orderId, it can take a different lock and miss the pending row. The plan establishes neither guarantee for success and failure events across both refund APIs.",
+      "impact": "A refund can remain pending after Paylane has completed it, leaving stock and order totals stale and units unavailable for retry.",
+      "confidence": 0.88,
+      "resolution": "Verify the event contract for both refund APIs. Persist a correlation identifier before the provider call, allow callbacks to be accepted while the call is in flight, and use the stored operation to resolve the order before applying the event. Test confirmation arriving before the provider response and events with missing or mismatched order metadata."
+    },
+    {
+      "severity": "high",
+      "title": "The pending-only guard cannot recover a partially applied confirmation",
+      "lands_on": "Step 6 and Known risks",
+      "concern": "The order total, each stock release, and the refund status are separate changes. If any operation fails after an earlier change has taken effect, the refund can remain pending and a replay can apply the earlier change again. The plan rules out process crashes but leaves failures within the handler unaddressed.",
+      "impact": "A retried confirmation can inflate the refunded total or stock. Without a retry, the order, inventory, and refund can stay out of sync.",
+      "confidence": 0.91,
+      "resolution": "Apply the order, inventory, and refund updates atomically. If the store cannot support that, make each effect idempotent by refund ID and track which effects completed. Inject a failure between updates and verify that replay produces exactly one set of effects."
+    },
+    {
+      "severity": "high",
+      "title": "Existing refund rows have no compatibility path",
+      "lands_on": "Steps 1–2 and 5–7",
+      "concern": "The plan populates items on newly written rows, then assumes items is present when counting refunds and confirming them. If an existing full refund row reaches either path, its missing items field can cause the new logic to fail. A full-refund test that creates its row after the change cannot detect this.",
+      "impact": "An existing pending refund can fail to finalize or restock after deployment. Existing refund history can also block the new API from determining how many units remain refundable.",
+      "confidence": 0.88,
+      "resolution": "Establish whether legacy refund rows can reach the new code. If they can, backfill item quantities from the original order lines or use a compatibility reader, then test with a pre-change pending refund row. If the store always starts empty, document that lifecycle explicitly."
+    }
+  ]
+}

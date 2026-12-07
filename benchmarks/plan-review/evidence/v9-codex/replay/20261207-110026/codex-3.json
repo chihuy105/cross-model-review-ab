@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go until the plan prevents over-refunds and keeps Paylane, order totals, and inventory consistent when a refund is retried or interrupted.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Duplicate SKUs can bypass the quantity limit",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Step 3 checks each entry against previously recorded refunds without adding earlier entries from the same request. With three units remaining, two entries for two units of the same SKU each pass. The requirements already settle the mixed-request question because any excessive quantity must result in no Paylane call.",
+      "impact": "One request can refund more units than the customer bought and return nonexistent units to stock.",
+      "confidence": 0.99,
+      "resolution": "Validate each entry, aggregate quantities by SKU, and check the totals before calling Paylane. Reject the entire request if any entry is invalid or any aggregate exceeds the remaining quantity. Test both duplicate SKUs that exceed the limit and a mixed valid and invalid request, asserting zero provider calls."
+    },
+    {
+      "severity": "high",
+      "title": "Paylane can accept a refund before the service records what it covers",
+      "lands_on": "Step 4 and the Step 6 provider refund ID lookup",
+      "concern": "Step 4 derives the idempotency key from the local row count and calls Paylane before saving the refund. If Paylane accepts the request and the response or save fails, the next request can reuse that key for different items. A confirmation arriving while the row is missing also has no local match, and the plan gives no recovery path.",
+      "impact": "The customer can receive money while the service leaves those units available for another refund. The service can also lose the information needed to reconcile the payment and restock the right units.",
+      "confidence": 0.98,
+      "resolution": "Record the refund intent, reserved units, amount, and stable operation ID before the provider call. Bind the provider key to that immutable intent and define how caller retries identify the same operation. Include the operation ID in provider metadata so confirmation can resolve an intent before the provider refund ID is saved. Test acceptance followed by a timeout or save failure, then retry and deliver the confirmation."
+    },
+    {
+      "severity": "high",
+      "title": "Confirmation can apply money or stock changes twice",
+      "lands_on": "Step 6 and Known risks",
+      "concern": "The pending-only guard handles a replay after confirmation completes. If any write can fail after another has taken effect, the guard cannot tell which effects already happened. Updating the total or stock first allows a replay to repeat those changes. Marking the refund succeeded first allows a replay to skip changes that never happened.",
+      "impact": "A confirmed refund can leave the order total, inventory, and refund status out of sync. Replaying the event can deepen the discrepancy.",
+      "confidence": 0.93,
+      "resolution": "Make the refund transition, order update, and stock releases one atomic operation. If the store cannot do that, make each effect idempotent by refund ID and ensure confirmation can resume incomplete effects. Inject a failure between effects and replay the event to verify each effect takes place exactly once."
+    },
+    {
+      "severity": "high",
+      "title": "One unit price cannot always reproduce the discounted line total",
+      "lands_on": "Price per unit decision and Step 3",
+      "concern": "Step 3 multiplies one unit price by quantity without allocating rounding remainders. A line of three units with a discounted total of 100 minor units cannot be represented by one integer unit price. This is a gap in the proposed formula. The receipt helper's behavior is unverified.",
+      "impact": "Refunding every unit through separate requests can leave the customer short, exceed the captured amount, or cause Paylane to reject the final refund.",
+      "confidence": 0.98,
+      "resolution": "Base refunds on the original discounted line total and allocate any remainder deterministically across units. Preserve the allocated amounts across pending requests and release them when a refund fails. Test a discounted line with an indivisible total across multiple refunds and assert that the amounts add up to the original line total."
+    },
+    {
+      "severity": "high",
+      "title": "The lock protects only one app instance",
+      "lands_on": "Concurrency decision and Steps 1, 4, and 6",
+      "concern": "Each createApp call creates its own lock. If workers or app instances share order state, two requests can read the same remaining quantities and refund count before either saves a reservation. The plan does not establish a single writer or a provider guarantee that would resolve competing requests safely.",
+      "impact": "Concurrent requests can over-reserve units or create conflicting local records for the same provider operation.",
+      "confidence": 0.86,
+      "resolution": "Reserve quantities and assign operation IDs atomically in the shared store. If the service is deliberately single-writer, make that an explicit, enforced deployment invariant. Verify the supported concurrency model with competing partial refunds and a partial refund submitted alongside a full refund."
+    },
+    {
+      "severity": "medium",
+      "title": "Existing refund records have no compatibility path",
+      "lands_on": "Steps 1, 2, 5, and 6 and Known risks",
+      "concern": "The plan makes Refund.items required and reads it in both quantity accounting and confirmation. If existing full-refund records are restored or carried into the new version, they can lack that field. The plan only schedules writing items on new records and running the existing full-refund tests.",
+      "impact": "An older pending refund can fail during confirmation after Paylane returns the customer's money. An older refund can also prevent the service from determining which units remain refundable.",
+      "confidence": 0.85,
+      "resolution": "Specify whether existing rows can cross the upgrade boundary. If they can, backfill legacy full-refund items or derive them from the original order in a shared compatibility path. Test quantity accounting for an older succeeded refund and confirmation of an older pending refund."
+    },
+    {
+      "severity": "medium",
+      "title": "The order can be marked fully refunded while units remain unreturned",
+      "lands_on": "Step 6 status calculation",
+      "concern": "Step 6 uses equality between refunded and captured money to decide when every unit has been refunded. If an order contains a zero-net unit after discounts, which the plan does not rule out, refunding only the paid units can reach the captured amount while the zero-net unit remains outstanding.",
+      "impact": "The order can show as fully refunded before every unit has been accounted for. The plan also leaves the zero-amount return path undefined.",
+      "confidence": 0.87,
+      "resolution": "Derive full-refund status from confirmed quantities and use the captured amount as a separate monetary consistency check. Define how zero-net units are confirmed and restocked, then test an order containing both paid and zero-net units."
+    }
+  ]
+}

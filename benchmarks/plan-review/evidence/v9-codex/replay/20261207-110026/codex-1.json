@@ -1,0 +1,78 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go. The plan leaves paths to over-refund quantities, return the wrong amount, and apply a confirmed refund more than once.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Repeated SKUs can exceed the remaining quantity",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Step 3 compares each entry against the same previously refunded total. With two units remaining, two entries requesting two units each both pass. An empty request also passes the per-entry checks and reaches Paylane with a zero amount.",
+      "impact": "One request can charge a refund and return stock for more units than the customer bought. An empty request can reach the provider or create a refund record without returning any items.",
+      "confidence": 0.99,
+      "resolution": "Keep the request all-or-nothing. Reject an empty list, validate each entry, combine quantities by SKU, and compare each combined quantity against the remaining units before calling Paylane. Test that mixed valid and invalid entries, repeated SKUs that exceed the limit, and empty requests make no provider call."
+    },
+    {
+      "severity": "high",
+      "title": "A single receipt unit price cannot preserve every discounted line total",
+      "lands_on": "Steps 3 and 6",
+      "concern": "Multiplying one unit price by quantity fails when a discounted line total cannot be divided evenly in minor units. For a three-unit line that cost 100 cents, no single whole-cent unit price makes the three refunds sum to 100 cents. The plan schedules no allocation for the remainder.",
+      "impact": "Customers can receive too much or too little. An over-refund can be rejected by Paylane, and an under-refund can leave an order partially refunded after every unit was returned.",
+      "confidence": 0.98,
+      "resolution": "Allocate the original discounted line total across units in minor currency units, including a deterministic allocation of the remainder. Reserve those allocations for pending refunds, release them on failure, and test that separate refunds of an unevenly discounted line add up to exactly what the customer paid."
+    },
+    {
+      "severity": "high",
+      "title": "A provider timeout can attach the wrong items to a refund",
+      "lands_on": "Step 4 and the refund-count idempotency key",
+      "concern": "If Paylane accepts a refund but the response times out or the pending record fails to save, the local refund count stays unchanged. The next request can reuse the same key for a different set of items. Depending on Paylane's idempotency behavior, it can reject that request or return the first refund under the second request's items.",
+      "impact": "A customer can receive money with no matching local record, or confirmation can restock the wrong items. The service has no scheduled way to recover an accepted refund whose response was lost.",
+      "confidence": 0.96,
+      "resolution": "Record the refund attempt and reserve its items before calling Paylane. Bind a stable provider key to that attempt's item list and amount, define how callers retry the same operation, and reconcile ambiguous outcomes before releasing the reservation. Test accepted-then-timeout and accepted-then-save-failure cases."
+    },
+    {
+      "severity": "high",
+      "title": "The confirmation handler can repeat effects after partial failure",
+      "lands_on": "Step 6 and Known risks",
+      "concern": "The pending-only guard prevents a replay after all updates finish. If an order update or stock release takes effect and a later operation fails before the refund is marked succeeded, the refund remains eligible for processing on replay. Whether individual store operations can throw is unspecified, and the plan expressly leaves partial writes unrecovered.",
+      "impact": "A confirmed provider refund can be counted twice locally, return stock twice, or leave the order and inventory out of sync.",
+      "confidence": 0.95,
+      "resolution": "Apply the refund status, order total, and stock changes atomically. If inventory cannot join that transaction, make each effect idempotent by refund ID and resume incomplete effects on replay. Test a failure after the first effect and then redeliver the event."
+    },
+    {
+      "severity": "high",
+      "title": "The lock only protects callers that share one app instance",
+      "lands_on": "Concurrency decision and Steps 2, 4, and 6",
+      "concern": "Each createApp call creates its own mutex. If multiple app instances or workers can act on the same orders, both can validate against the same remaining quantity before either saves its refund. The webhook path also uses event metadata as its lock key before resolving the local refund, with no stated guarantee that this key matches the refund's order.",
+      "impact": "Competing calls can reserve the same units or reuse the same provider key. A handler using a different lock key can race with refund creation or confirmation.",
+      "confidence": 0.9,
+      "resolution": "Enforce quantity reservations and state transitions in the shared store if multiple instances can access it. If the service requires a single shared app instance per store, make that invariant explicit and test it. Resolve each webhook to its local refund attempt and coordinate on the stored order ID."
+    },
+    {
+      "severity": "high",
+      "title": "Full refunds may still be accepted while a partial refund is pending",
+      "lands_on": "Step 5 and the ALREADY_REFUNDED requirement",
+      "concern": "Step 5 carries forward the existing full-refund flow and only changes the stored items. The plan does not establish what its existing guard checks. If it uses the order status or refunded amount, a pending partial refund is invisible because Step 6 updates those fields only on confirmation.",
+      "impact": "A full refund request can reach Paylane while a partial refund is already pending, instead of returning ALREADY_REFUNDED.",
+      "confidence": 0.8,
+      "resolution": "Make the full-refund guard check recorded refund attempts inside the same reservation boundary. Specify how failed attempts affect ALREADY_REFUNDED and test a full-refund call made before the pending partial refund's webhook arrives."
+    },
+    {
+      "severity": "medium",
+      "title": "Existing refund records may lack the items field",
+      "lands_on": "Steps 1, 2, 5, and 6 and Known risks",
+      "concern": "The plan adds items to newly written refunds and makes two readers depend on it. If refund rows created before this change can be read by the new version, neither reader has a compatibility path. A passing full-refund test that creates fresh rows would miss this case.",
+      "impact": "A pending full refund created before the change can fail during confirmation, and older refunds can break remaining-quantity checks.",
+      "confidence": 0.84,
+      "resolution": "Verify the lifetime of existing refund rows across rollout. If they can survive, backfill their full-order items or make both readers handle the legacy shape using the original order lines. Test confirmation and quantity accounting with a refund record that has no items field."
+    },
+    {
+      "severity": "medium",
+      "title": "Reaching the captured total can leave items unreturned",
+      "lands_on": "Steps 3 and 6 and the order-status requirement",
+      "concern": "If an order can include units with a zero net price, refunding all paid units reaches the captured total while those units remain unreturned. A later request for just the zero-price units also has no defined path other than sending a zero-amount refund to Paylane.",
+      "impact": "An order can appear fully refunded while some eligible units are still outstanding, and those units may have no way back into stock.",
+      "confidence": 0.88,
+      "resolution": "Base completion on succeeded quantities for every refundable line. Define how eligible zero-value returns are recorded and restocked without a zero-amount provider call, and test a mixed paid and zero-value order. If zero-value units are impossible, identify and test the invariant that prevents them."
+    }
+  ]
+}

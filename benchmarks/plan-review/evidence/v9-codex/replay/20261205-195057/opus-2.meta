@@ -1,0 +1,12 @@
+arm=opus
+round=2
+entry=claude:opus:high
+expected=claude opus:high (in-family)
+chain=claude opus:high (in-family)
+exit=0
+valid=yes
+reason=
+seconds=103
+arm_dir=<arms>/orderdesk-b9a7dc
+payload_sha=0e07f62efe8689f39d156ad36c5c86bedd12cc26bc37caa8dde596e9eb1f9640
+plan=plans/replay-plan-v7.md

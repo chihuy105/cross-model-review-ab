@@ -1,0 +1,69 @@
+{
+  "verdict": "needs-attention",
+  "summary": "No-go until the plan prevents over-refunds and can recover when Paylane accepts a refund but the local save fails.",
+  "findings": [
+    {
+      "severity": "high",
+      "title": "Repeated SKUs can bypass the quantity limit",
+      "lands_on": "Step 3 and Least sure",
+      "concern": "Step 3 checks each entry against the same previously refunded quantity. With three units remaining, two entries requesting two units of the same SKU each pass, and Step 4 sends the amount for four units to Paylane. The requirement that an over-limit quantity result in no Paylane call makes validation of the entire request essential.",
+      "impact": "The customer can receive money for units they never purchased, and the confirmation can return excess units to stock.",
+      "confidence": 0.99,
+      "resolution": "Validate each entry, aggregate requested quantities by SKU, and compare each aggregate against the available quantity before calling Paylane. Keep rejection atomic and test that repeated entries exceeding availability cause zero provider calls."
+    },
+    {
+      "severity": "high",
+      "title": "A single unit price cannot always refund the exact paid amount",
+      "lands_on": "Price per unit decision and Step 3",
+      "concern": "For a line with three units and a net paid amount of 100 minor units, no single integer unit price multiplied by three yields 100. Step 3 supplies no remainder rule. This issue follows from the proposed formula regardless of how the receipt helper currently rounds.",
+      "impact": "Successive partial refunds can leave the customer short, return too much, or fail provider amount validation on the final refund.",
+      "confidence": 0.99,
+      "resolution": "Allocate the original line net across individual units in minor units using a deterministic remainder rule. Persist the allocation reserved by each refund and release it on terminal failure. Test that split refunds, including a failed attempt followed by a retry, sum to the amount originally paid."
+    },
+    {
+      "severity": "high",
+      "title": "A provider-accepted refund can become untraceable",
+      "lands_on": "Step 4 idempotency key and save ordering, Step 6 lookup, and Known risks",
+      "concern": "The first local refund record is saved after the provider call. If Paylane accepts the refund and the response times out or the save fails, the handler has no local record to match. The refund count also stays unchanged, so a later request for different items can reuse the same idempotency key with a different payload. The process lock cannot resolve either case.",
+      "impact": "Money can move while the local order and inventory remain unchanged. A subsequent refund can collide with the unresolved attempt.",
+      "confidence": 0.98,
+      "resolution": "Persist a refund attempt with its reserved units, amount, and stable idempotency key before calling Paylane. Send the attempt ID in provider metadata, use it to correlate early confirmations, and reconcile ambiguous outcomes by retrying the same stored payload. Test provider acceptance followed by a timeout or local save failure."
+    },
+    {
+      "severity": "high",
+      "title": "The pending guard alone cannot make stock changes exactly once",
+      "lands_on": "Confirmation workflow, Step 6, and Known risks",
+      "concern": "The confirmation changes the refund, order, and inventory separately. If processing stops after a stock or balance update but before the terminal status is saved, a retried event still sees a pending refund and can repeat the update. The lock serializes handlers while they are running and leaves partial changes in place after a failure.",
+      "impact": "Webhook recovery can double-restock inventory or double-count refunded money. Saving the terminal status before those updates would leave an interrupted refund with effects still missing.",
+      "confidence": 0.96,
+      "resolution": "Apply the refund transition, order update, and restock in one atomic operation, or make each effect independently idempotent using the refund ID and reconcile incomplete effects. Verify recovery by interrupting confirmation between effects and replaying the same event."
+    },
+    {
+      "severity": "high",
+      "title": "The refund limit is enforced only within one app instance",
+      "lands_on": "Concurrency decision and Steps 3 through 6",
+      "concern": "Each createApp call constructs its own lock. If two instances can act on the same order, both can validate against the same remaining quantity before either saves a reservation. This is an inference about a possible deployment. The plan establishes no single-instance boundary and gives no shared concurrency guarantee.",
+      "impact": "Concurrent callers can reserve the same units. Requests with different payloads can also claim the same count-based provider key.",
+      "confidence": 0.85,
+      "resolution": "Make validation and reservation atomic in the shared store, and verify the same-order race across independent app instances. If a single app instance is a deployment requirement, state and enforce that boundary explicitly."
+    },
+    {
+      "severity": "medium",
+      "title": "The full-refund status can be reached while units remain",
+      "lands_on": "Step 6 equality check and Step 7 verification",
+      "concern": "Step 6 treats refunded money equaling captured money as proof that all units were returned. If a coupon can reduce a line to zero or an order can include a free item, returning all paid units reaches that equality while the zero-value units remain. The plan supplies neither a pricing invariant that rules out this case nor a rule for a return with zero monetary value.",
+      "impact": "An order can show as fully refunded while it still has returnable units. Those units can also get stuck if a zero-amount provider request fails.",
+      "confidence": 0.87,
+      "resolution": "Determine completion from succeeded quantities for every line and check monetary totals separately. Define how to complete a zero-value return and verify the status and stock changes on an order containing both paid and zero-value units."
+    },
+    {
+      "severity": "medium",
+      "title": "The new required items field has no compatibility path",
+      "lands_on": "Steps 1, 2, 5, and 6, and Known risks",
+      "concern": "Step 5 supplies items on newly created full refunds, while Steps 2 and 6 consume the field on existing records. If records from the previous shape can reach the new code, a pending full refund can fail during confirmation and quantity calculation can fail for an order with a prior refund. Availability of older records is an inference because the plan describes an in-memory store and leaves its upgrade boundary unspecified.",
+      "impact": "A confirmed provider refund can remain pending locally or miss its inventory update. Testing full refunds created by the new code would leave this case uncovered.",
+      "confidence": 0.82,
+      "resolution": "Establish whether old-shape rows can reach the new release. If they can, backfill items from each order for known legacy full refunds before enabling the new readers, or add an explicit legacy read path. Verify both confirmation of an old pending refund and quantity validation with an old succeeded refund."
+    }
+  ]
+}
