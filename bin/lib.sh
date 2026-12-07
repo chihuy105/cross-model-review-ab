@@ -2,6 +2,12 @@
 # shellcheck disable=SC2034
 kit=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck disable=SC2034
+BENCH=${BENCH:-plan-review}
+# shellcheck disable=SC2034
+bench=$kit/benchmarks/$BENCH
+# shellcheck disable=SC2034
+ARMS_FILE=${ARMS_FILE:-$kit/config/arms.tsv}
+# shellcheck disable=SC2034
 REVIEW_RUNNER=${REVIEW_RUNNER:-$HOME/.claude/bin/agent-review.sh}
 # shellcheck disable=SC2034
 REVIEW_BRIEF_DIR=${REVIEW_BRIEF_DIR:-$HOME/.claude/skills/external-agent-review}
@@ -13,15 +19,43 @@ AGENT_ROUTE_BIN=${AGENT_ROUTE_BIN:-$HOME/.claude/bin/agent-route.sh}
 ARM_PARENT=${ARM_PARENT:-$HOME/ab-review-arms}
 # shellcheck disable=SC2034
 RUN_TIMEOUT=${RUN_TIMEOUT:-1800}
-NEON_ENTRY=${NEON_ENTRY:-agy:gemini-4-neon-high:high}
-OPUS_ENTRY=${OPUS_ENTRY:-claude:opus:high}
 
-entry_for() {
-  case "$1" in
-    neon) printf '%s\n' "$NEON_ENTRY" ;;
-    opus) printf '%s\n' "$OPUS_ENTRY" ;;
+arm_names() {
+  awk -F'\t' 'NR > 1 && $1 != "" { print $1 }' "$ARMS_FILE"
+}
+
+arm_field() {
+  local arm=$1 field=$2 col val
+  case "$field" in
+    entry) col=2 ;;
+    builder) col=3 ;;
+    chain) col=4 ;;
     *) return 1 ;;
   esac
+  val=$(awk -F'\t' -v arm="$arm" -v col="$col" 'NR > 1 && $1 == arm { print $col; found = 1; exit } END { if (!found) exit 1 }' "$ARMS_FILE") || return 1
+  if [ "$field" = "chain" ]; then
+    case "$val" in
+      /*) printf '%s\n' "$val" ;;
+      *) printf '%s/%s\n' "$kit" "$val" ;;
+    esac
+  else
+    printf '%s\n' "$val"
+  fi
+}
+
+entry_for() {
+  local val env_name override=""
+  val=$(arm_field "$1" entry) || return 1
+  env_name="$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')_ENTRY"
+  case "$env_name" in
+    *[!A-Z0-9_]*|[0-9]*|"") ;;
+    *) override=${!env_name:-} ;;
+  esac
+  if [ -n "$override" ]; then
+    printf '%s\n' "$override"
+  else
+    printf '%s\n' "$val"
+  fi
 }
 
 chain_line_for() {
@@ -48,15 +82,27 @@ resolve_plan() {
   local candidate dir
   case "$1" in
     /*) candidate=$1 ;;
-    *) if [ -f "$kit/$1" ]; then candidate=$kit/$1; else candidate=$PWD/$1; fi ;;
+    *)
+      if [ -f "$bench/$1" ]; then
+        candidate=$bench/$1
+      elif [ -f "$kit/$1" ]; then
+        candidate=$kit/$1
+      else
+        candidate=$PWD/$1
+      fi
+      ;;
   esac
   [ -f "$candidate" ] || return 1
   dir=$(cd "$(dirname "$candidate")" && pwd -P) || return 1
   candidate=$dir/$(basename "$candidate")
   case "$candidate" in
-    "$kit"/*) printf '%s\n' "$candidate" ;;
+    "$bench"/*) printf '%s\n' "$candidate" ;;
     *) return 1 ;;
   esac
+}
+
+plan_rel() {
+  printf '%s\n' "${1#"$bench"/}"
 }
 
 bug_numbers() {
@@ -80,7 +126,7 @@ bug_numbers() {
       }
       printf "]\n"
     }
-  ' "$kit/oracle/answer-key.md"
+  ' "$bench/oracle/answer-key.md"
 }
 
 valid_grade() {

@@ -1,0 +1,4 @@
+arm	entry	builder	chain
+neon	agy:gemini-4-neon-high:high	default	config/chains/neon.chain
+opus	claude:opus:high	claude	config/chains/opus.chain
+codex	codex:gpt-6.2-sol:high	default	config/chains/codex.chain

@@ -1,0 +1,3 @@
+plan.primary=codex:gpt-6.2-sol:high
+plan.backup=none
+plan.fallback=claude:opus:high

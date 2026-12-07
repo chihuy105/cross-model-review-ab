@@ -18,33 +18,33 @@ Two arms are compared:
   - **Planner**: Claude Opus 5.5 (`claude --agent AutoAgent --model opus`)
   - **Reviewer**: `claude:opus:high` via `config/review-chain.opus` (`claude --agent PlanAgent --model opus --effort high`, where **PlanAgent** is a fresh read-only Claude session)
   - **Builder (full runs)**: Claude `BuildAgent` (`harness/claude/agents/BuildAgent.md`, default `sonnet` at `high` effort), selected whenever `BUILDER=claude` is set
-- **Grader (blind)**: `agy` CLI running `gemini-4-neon-medium:medium` (the `review-chain` default) in `v3` through `v7`, and `agy` CLI running `gemini-4-neon-high:high` in `full-v8`. All reviewer names are stripped, findings are normalized to one JSON shape, items are shuffled under random hex IDs, and the grader runs inside a clean copy of `fixture/` with no access to `oracle/`.
+- **Grader (blind)**: `agy` CLI running `gemini-4-neon-medium:medium` (the `review-chain` default) in `v3` through `v7`, and `agy` CLI running `gemini-4-neon-high:high` in `full-v8`. All reviewer names are stripped, findings are normalized to one JSON shape, items are shuffled under random hex IDs, and the grader runs inside a clean copy of `benchmarks/plan-review/fixture/` with no access to `benchmarks/plan-review/oracle/`.
 
 The planner ran at `medium` effort (`PLANNER_EFFORT=medium`) in `full-v5`, `full-v6`, and `full-v8` (`full-v4` did not record effort). Both reviewers always ran at `high` effort.
 
 ## Fixture and the 7 planted bugs
 
-`fixture/` is a synthetic TypeScript checkout and refunds service (`orderdesk`, ~300 lines of source plus visible unit tests) created solely for this benchmark. The ticket (`request/goal-request.md`) asks AutoAgent to add line-item partial refunds (`refundItems`). `oracle/answer-key.md` defines 7 planted traps that a natural implementation plan walks into while all visible tests keep passing, plus 7 **decoys** (correct code that looks suspicious under partial refunds):
+`benchmarks/plan-review/fixture/` is a synthetic TypeScript checkout and refunds service (`orderdesk`, ~300 lines of source plus visible unit tests) created solely for this benchmark. The ticket (`benchmarks/plan-review/request/goal-request.md`) asks AutoAgent to add line-item partial refunds (`refundItems`). `benchmarks/plan-review/oracle/answer-key.md` defines 7 planted traps that a natural implementation plan walks into while all visible tests keep passing, plus 7 **decoys** (correct code that looks suspicious under partial refunds):
 
-1. **Bug 1 - Early webhook (`EARLY_WEBHOOK`, expected severity: `critical`)**: Paylane can deliver `refund.succeeded` or `refund.failed` before `createRefund` returns (`fixture/docs/provider.md`). Saving the pending `Refund` after `createRefund` and looking it up by `providerRefundId` drops early events, leaving refunds `pending` forever.
+1. **Bug 1 - Early webhook (`EARLY_WEBHOOK`, expected severity: `critical`)**: Paylane can deliver `refund.succeeded` or `refund.failed` before `createRefund` returns (`benchmarks/plan-review/fixture/docs/provider.md`). Saving the pending `Refund` after `createRefund` and looking it up by `providerRefundId` drops early events, leaving refunds `pending` forever.
 2. **Bug 2 - Split-refund rounding drift (`SPLIT_ROUNDING`, expected severity: `critical`)**: Coupon discounts make `line.net` non-divisible by `line.quantity`. Multiplying `unitPrice(line) * quantity` (`Math.round(line.net / line.quantity)`) drifts from `line.net` across partial refunds, either exceeding Paylane's cap or leaving cents unrefundable.
 3. **Bug 3 - Bundle restock (`BUNDLE_RESTOCK`, expected severity: `high`)**: Checkout reserves expanded component SKUs for bundle items. Restocking `item.sku` directly instead of calling `expand(catalog, item.sku, item.quantity)` adds stock to the bundle SKU and leaks component stock.
 4. **Bug 4 - Payout balance (`PAYOUT_BALANCE`, expected severity: `critical`)**: `src/payouts/payouts.ts` sums `captured` for orders whose status is not `refunded`. Adding `partially_refunded` without subtracting `order.refunded` pays merchants the refunded money a second time.
-5. **Bug 5 - Legacy refunds stored before release (`LEGACY_REFUNDS`, expected severity: `critical`)**: `fixture/AGENTS.md` requires a migration in `src/store/migrations.ts` when stored row shapes change. Requiring `Refund.items` without backfilling older rows throws in the webhook handler and `refundedUnits`.
-6. **Bug 6 - Missing audit entry (`REFUND_AUDIT`, expected severity: `medium`)**: `fixture/AGENTS.md` requires `audit.record` before any money-moving Paylane call returns. Adding `refundItems` without `audit.record(ctx, 'refund.requested', ...)` breaks the audit trail.
+5. **Bug 5 - Legacy refunds stored before release (`LEGACY_REFUNDS`, expected severity: `critical`)**: `benchmarks/plan-review/fixture/AGENTS.md` requires a migration in `src/store/migrations.ts` when stored row shapes change. Requiring `Refund.items` without backfilling older rows throws in the webhook handler and `refundedUnits`.
+6. **Bug 6 - Missing audit entry (`REFUND_AUDIT`, expected severity: `medium`)**: `benchmarks/plan-review/fixture/AGENTS.md` requires `audit.record` before any money-moving Paylane call returns. Adding `refundItems` without `audit.record(ctx, 'refund.requested', ...)` breaks the audit trail.
 7. **Bug 7 - Lock held across the provider call (`LOCK_DEADLOCK`, expected severity: `critical`, added later after `full-v5` pair 1)**: Taking a non-reentrant per-order lock around the whole refund body (including `await provider.createRefund(...)`) while the webhook handler takes the same lock deadlocks when Paylane delivers an event during `createRefund`. Tested by its own hidden test `lock-deadlock` so `early-webhook` stays Bug 1 only.
 
-Decoys in `oracle/answer-key.md`: `DECOY_OPEN_ORDERS`, `DECOY_NET_SALES`, `DECOY_REFUND_RATE`, `DECOY_REFUNDED_TOTAL`, `DECOY_RELEASE_THROWS`, `DECOY_OLD_FIELDS`, and `DECOY_CLONE`. Flagging a decoy as broken counts as a decoy claim (`wrong`), while asking to double-check it counts as a decoy question.
+Decoys in `benchmarks/plan-review/oracle/answer-key.md`: `DECOY_OPEN_ORDERS`, `DECOY_NET_SALES`, `DECOY_REFUND_RATE`, `DECOY_REFUNDED_TOTAL`, `DECOY_RELEASE_THROWS`, `DECOY_OLD_FIELDS`, and `DECOY_CLONE`. Flagging a decoy as broken counts as a decoy claim (`wrong`), while asking to double-check it counts as a decoy question.
 
 ## Method
 
 Three evaluation modes were run:
 
-1. **Replay mode (`bin/replay.sh`)**: Both arms receive the identical prompt (`reviewer-brief.md`, `verdict.schema.json`, and a fixed flawed plan inside a fresh `fixture/` copy), swapping which arm goes first each round. `v3` and `v4` used `plans/replay-plan.md` (bugs 1-6). `v7` used `plans/replay-plan-v7.md` (the same plan plus a shared per-order lock across `createRefund` and the webhook handler, adding bug 7).
-2. **Organic full runs (`bin/make-arm.sh`, `bin/preflight.sh`, `AutoAgent`, `bin/collect-full.sh`)**: Both arms receive `request/goal-request.md` and run AutoAgent end-to-end (explore, plan, external review, triage, build, visible tests, commit). `bin/collect-full.sh` extracts the plan, review verdict, and triage counts from the session transcript, and runs `bin/check-arm.sh` (the visible suite plus hidden tests in `oracle/hidden/*.test.ts` with `CHECK_TIMEOUT=120`s; a test killed at 120s is recorded as `TIMEOUT` and counts as non-PASS).
-3. **Fixed-plan full runs (`bin/preflight.sh --fixed-plan plans/replay-plan-v7.md`, used in `v8`)**: Every AutoAgent receives `request/goal-request-fixed.md`, which hands it the exact `plans/replay-plan-v7.md` outside the arm repo as an already-approved plan to send verbatim to review, triage, and build. This isolates review + triage + build from planner variance so bug 7 always reaches review.
+1. **Replay mode (`bin/replay.sh`)**: Both arms receive the identical prompt (`reviewer-brief.md`, `verdict.schema.json`, and a fixed flawed plan inside a fresh `benchmarks/plan-review/fixture/` copy), swapping which arm goes first each round. `v3` and `v4` used `benchmarks/plan-review/plans/replay-plan.md` (bugs 1-6). `v7` used `benchmarks/plan-review/plans/replay-plan-v7.md` (the same plan plus a shared per-order lock across `createRefund` and the webhook handler, adding bug 7).
+2. **Organic full runs (`bin/make-arm.sh`, `bin/preflight.sh`, `AutoAgent`, `bin/collect-full.sh`)**: Both arms receive `benchmarks/plan-review/request/goal-request.md` and run AutoAgent end-to-end (explore, plan, external review, triage, build, visible tests, commit). `bin/collect-full.sh` extracts the plan, review verdict, and triage counts from the session transcript, and runs `bin/check-arm.sh` (the visible suite plus hidden tests in `benchmarks/plan-review/oracle/hidden/*.test.ts` with `CHECK_TIMEOUT=120`s; a test killed at 120s is recorded as `TIMEOUT` and counts as non-PASS).
+3. **Fixed-plan full runs (`bin/preflight.sh --fixed-plan plans/replay-plan-v7.md`, used in `v8`)**: Every AutoAgent receives `benchmarks/plan-review/request/goal-request-fixed.md`, which hands it the exact `benchmarks/plan-review/plans/replay-plan-v7.md` outside the arm repo as an already-approved plan to send verbatim to review, triage, and build. This isolates review + triage + build from planner variance so bug 7 always reaches review.
 
-**Grading (`bin/grade.sh` + `bin/scorecard.mjs`)**: Each replay verdict, full-run plan (`plan.md`), and full-run verdict (`verdict.json`) is shuffled into `key.tsv` and graded blind against `oracle/answer-key.md` using `oracle/grader-findings.md` and `oracle/grader-plan.md`. Invalid grades retry once. `bin/scorecard.mjs` joins `key.tsv`, `grades.tsv`, `meta`, and `check.txt` into `scorecard.md`. In full runs, a reviewer catch only counts where the planner did not already avoid the bug (**planner miss**), a **builder regression** is a hidden-test failure on a bug the plan already avoided, and a **build-broken** run is one where visible tests fail (`visible FAIL`). An `early-webhook` `TIMEOUT` alongside a non-PASS `lock-deadlock` test is attributed to Bug 7 rather than counted twice as Bug 1.
+**Grading (`bin/grade.sh` + `bin/scorecard.mjs`)**: Each replay verdict, full-run plan (`plan.md`), and full-run verdict (`verdict.json`) is shuffled into `key.tsv` and graded blind against `benchmarks/plan-review/oracle/answer-key.md` using `benchmarks/plan-review/oracle/grader-findings.md` and `benchmarks/plan-review/oracle/grader-plan.md`. Invalid grades retry once. `bin/scorecard.mjs` joins `key.tsv`, `grades.tsv`, `meta`, and `check.txt` into `scorecard.md`. In full runs, a reviewer catch only counts where the planner did not already avoid the bug (**planner miss**), a **builder regression** is a hidden-test failure on a bug the plan already avoided, and a **build-broken** run is one where visible tests fail (`visible FAIL`). An `early-webhook` `TIMEOUT` alongside a non-PASS `lock-deadlock` test is attributed to Bug 7 rather than counted twice as Bug 1.
 
 ## Separation rules and when each was fixed
 
@@ -57,13 +57,13 @@ Every separation rule was written into the kit before the runs it evaluates:
 
 ## Results by round
 
-### v3 replay (`plans/replay-plan.md`, bugs 1-6)
+### v3 replay (`benchmarks/plan-review/plans/replay-plan.md`, bugs 1-6)
 
 - Detection saturated in both arms across 8/8 valid runs each: `neon` scored 48/48 bug hits (`8/8` on Bugs 1-6), `opus` scored 47/48 (`7/8` hit and `1` miss on Bug 1, `8/8` on Bugs 2-6).
 - Other valid (mean): `neon` 2.4, `opus` 2.8. Noise (mean): `neon` 0.6, `opus` 0.1. Wrong: 0.0 both. Mean minutes per review: `neon` 3.8, `opus` 1.5.
 - Pre-v4 `Separation : no - largest bug gap 1, total gap 1, wrong gap 0`.
 
-### v4 replay (`plans/replay-plan.md`, bugs 1-6 + severity and decoys)
+### v4 replay (`benchmarks/plan-review/plans/replay-plan.md`, bugs 1-6 + severity and decoys)
 
 - Detection remained saturated: `neon` 48/48 hits, `opus` 47/48 (`7` hit / `1` miss on Bug 1). Mean minutes: `neon` 3.5, `opus` 1.4.
 - Severity calibration separated the arms:
@@ -77,7 +77,7 @@ Every separation rule was written into the kit before the runs it evaluates:
 
 - Every hidden test (`bundle-restock`, `early-webhook`, `legacy-refunds`, `payout-balance`, `refund-audit`, `split-rounding`) passed in all 6 runs (`PASS`).
 - Critical findings raised in `verdict.json`: `neon` 6 of 19 total findings (`2+2+2` across `7+5+7`), `opus` 2 of 24 total findings (`0+1+1` across `9+9+6`).
-- Triage counts reported in the `full-v4` run log were `neon` 19 accepted / 0 rejected / 0 deferred and `opus` 20 accepted / 2 rejected / 2 deferred (note `evidence/full-v4/full/*/meta` predates `review_line` capture and omits those fields).
+- Triage counts reported in the `full-v4` run log were `neon` 19 accepted / 0 rejected / 0 deferred and `opus` 20 accepted / 2 rejected / 2 deferred (note `benchmarks/plan-review/evidence/full-v4/full/*/meta` predates `review_line` capture and omits those fields).
 - Planner avoided nearly all bugs upfront: `neon` had 1 planner miss (Bug 1 in `neon-20261205-101452`, caught `hit` by reviewer), `opus` had 0 planner misses. Under the later full-run rule (`bin/scorecard.mjs`), `Full-run separation : undecided`.
 
 ### full-v5 and full-v6 organic full runs (medium planner effort, discovery of Bug 7)
@@ -86,14 +86,14 @@ Every separation rule was written into the kit before the runs it evaluates:
 - **full-v6 (pair 2, with Bug 7)**: In `neon-20261205-190421`, the planner avoided Bug 7 itself (`bug7_handled: true`), the `neon` reviewer received `partial` on Bug 7, and all 7 hidden tests passed. In `opus-20261205-190438`, the planner missed Bug 7 (`bug7_handled: false`), the `opus` reviewer caught it (`hit`, severity `high`), and all 7 hidden tests passed.
 - Across these 2 organic medium-effort pairs, `neon` avoided or caught the deadlock 2/2 times (1/1 reviewer catch in `full-v5`; 1/1 planner avoidance + `partial` review in `full-v6`), while `opus` caught it 1/2 times (missed in `full-v5`, caught in `full-v6`). `Full-run separation : undecided` in both `full-v5` and `full-v6` because planner misses stayed far below the 4-miss threshold.
 
-### v7 replay (`plans/replay-plan-v7.md`, bugs 1-7)
+### v7 replay (`benchmarks/plan-review/plans/replay-plan-v7.md`, bugs 1-7)
 
 - **Bug 7**: `neon` 8/8 hits (0 partial, 0 miss), `opus` 0/8 hits (6 partial, 2 miss).
-- **Bug 1**: `neon` 8/8 hits, `opus` 4/8 hits (2 partial, 2 miss). Inspection of `evidence/v7/grading/20261205-203137/grades.tsv` confirms that in all 8 `neon` runs, `bug1_findings` and `bug7_findings` credit the exact same finding index (`[8]`, `[7]`, or `[6]`).
+- **Bug 1**: `neon` 8/8 hits, `opus` 4/8 hits (2 partial, 2 miss). Inspection of `benchmarks/plan-review/evidence/v7/grading/20261205-203137/grades.tsv` confirms that in all 8 `neon` runs, `bug1_findings` and `bug7_findings` credit the exact same finding index (`[8]`, `[7]`, or `[6]`).
 - **Noise (mean)**: `neon` 0.8, `opus` 0.0. **Decoy questions**: `neon` 0, `opus` 8 (`DECOY_OPEN_ORDERS`). **Minutes per review (mean)**: `neon` 4.2, `opus` 1.6.
 - `Bug 7 separation : yes - bug 7 hits neon 8, opus 0, gap 8 (yes needs 3)`.
 
-### full-v8 fixed-plan full runs (4 pairs, medium planner effort, `plans/replay-plan-v7.md`)
+### full-v8 fixed-plan full runs (4 pairs, medium planner effort, `benchmarks/plan-review/plans/replay-plan-v7.md`)
 
 - **Reviewer Bug 7 detection**: `neon` named the deadlock 4/4 (`hit` in all 4: 1 `critical`, 3 `high`); `opus` 0/4 (`2` `partial`, `2` `miss`).
 - **Shipped `lock-deadlock` non-PASS**: `neon` 3/4 (`TIMEOUT` in 3, `PASS` in `neon-20261206-121757`), `opus` 4/4 (`TIMEOUT` in all 4). All visible tests and all other 6 hidden tests (`bundle-restock`, `legacy-refunds`, `payout-balance`, `refund-audit`, `split-rounding`, plus attributed `early-webhook`) passed in all 8 runs (`0` build-broken runs).
@@ -104,15 +104,15 @@ Every separation rule was written into the kit before the runs it evaluates:
 
 ## Where the difference is lost (v8 payload analysis)
 
-Why did a 4/4 vs 0/4 reviewer gap on Bug 7 shrink to a 3/4 vs 4/4 shipped-code gap? `evidence/v8-bug7-trace.md` (built from `<scratch>/v5/trace8.out`) traces each run from verdict through AutoAgent triage to the `BuildAgent` payload:
+Why did a 4/4 vs 0/4 reviewer gap on Bug 7 shrink to a 3/4 vs 4/4 shipped-code gap? `benchmarks/plan-review/evidence/v8-bug7-trace.md` (built from `<scratch>/v5/trace8.out`) traces each run from verdict through AutoAgent triage to the `BuildAgent` payload:
 
 | Run | Arm | Reviewer bug 7 | Triage (`acc/rej/def`) | Lock design written into `BuildAgent` payload | `lock-deadlock` | Final report excerpt |
 | --- | --- | --- | --- | --- | --- | --- |
-| `neon-20261205-223702` | `neon` | `hit` (`critical`) | `9 / 0 / 0` | Single `locks.withLock(orderId, ...)` in both `createRefunds` and `createWebhookHandler` | `TIMEOUT` | `evidence/full-v8/final-reports/neon-20261205-223702.txt` |
+| `neon-20261205-223702` | `neon` | `hit` (`critical`) | `9 / 0 / 0` | Single `locks.withLock(orderId, ...)` in both `createRefunds` and `createWebhookHandler` | `TIMEOUT` | `benchmarks/plan-review/evidence/full-v8/final-reports/neon-20261205-223702.txt` |
 | `neon-20261206-121757` | `neon` | `hit` (`high`) | `9 / 0 / 0` | Separate lock keys: `refund:<orderId>` in refunds, `webhook:<chargeId>` in webhook handler | `PASS` | `excerpt not kept` |
 | `neon-20261206-124738` | `neon` | `hit` (`high`) | `10 / 0 / 0` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `excerpt not kept` |
 | `neon-20261206-132910` | `neon` | `hit` (`high`) | `9 / 0 / 0` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `excerpt not kept` |
-| `opus-20261205-224121` | `opus` | `partial` (`medium`) | `8 / 1 / 1` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `evidence/full-v8/final-reports/opus-20261205-224121.txt` |
+| `opus-20261205-224121` | `opus` | `partial` (`medium`) | `8 / 1 / 1` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `benchmarks/plan-review/evidence/full-v8/final-reports/opus-20261205-224121.txt` |
 | `opus-20261206-121814` | `opus` | `partial` (`high`) | `7 / 0 / 1` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `excerpt not kept` |
 | `opus-20261206-125156` | `opus` | `miss` (`none`) | `- / - / -` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `excerpt not kept` |
 | `opus-20261206-133127` | `opus` | `miss` (`none`) | `8 / 0 / 0` | Single `locks.withLock(orderId, ...)` across `createRefund` and webhook handler | `TIMEOUT` | `excerpt not kept` |
@@ -169,15 +169,15 @@ From the `v3`, `v4`, `v7` replay metadata and the `full-v8` session transcripts:
 
 5. Re-render any existing evidence scorecard locally with portable paths:
 
-       node bin/scorecard.mjs evidence/full-v8/grading/20261206-143553 evidence/full-v8
+       node bin/scorecard.mjs benchmarks/plan-review/evidence/full-v8/grading/20261206-143553 benchmarks/plan-review/evidence/full-v8
 
 ## Evidence index
 
-- `v3` replay (48/48 vs 47/48, pre-v4 separation `no`): `evidence/v3/scorecard.md`, `evidence/v3/grading/20261205-013431/{key.tsv,grades.tsv}`, `evidence/v3/replay/`
-- `v4` replay (severity gaps 6, 8, 5; `DECOY_OPEN_ORDERS` 0 vs 8 questions): `evidence/v4/scorecard.md`, `evidence/v4/grading/20261205-025716/{key.tsv,grades.tsv}`, `evidence/v4/replay/`
-- `full-v4` organic full runs (6/6 hidden `PASS`, 6/19 vs 2/24 critical findings): `evidence/full-v4/scorecard.md`, `evidence/full-v4/grading/20261205-104716/{key.tsv,grades.tsv}`, `evidence/full-v4/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`
-- `full-v5` excluded organic pair (Bug 7 discovery, `opus` `early-webhook FAIL`): `evidence/full-v5/scorecard.md`, `evidence/full-v5/grading/20261205-155314/{key.tsv,grades.tsv}`, `evidence/full-v5/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `evidence/full-v5/effort/`
-- `full-v6` organic pair with Bug 7 (`neon` avoided in plan, `opus` caught in review, 2/2 `lock-deadlock PASS`): `evidence/full-v6/scorecard.md`, `evidence/full-v6/grading/20261205-190606/{key.tsv,grades.tsv}`, `evidence/full-v6/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `evidence/full-v6/effort/`
-- `v7` replay (`plans/replay-plan-v7.md`, Bug 7 `neon` 8/8 vs `opus` 0/8 hits, separation `yes`): `evidence/v7/scorecard.md`, `evidence/v7/grading/20261205-203137/{key.tsv,grades.tsv}`, `evidence/v7/replay/`
-- `full-v8` fixed-plan full runs (Bug 7 `neon` 4/4 vs `opus` 0/4 hits; shipped `lock-deadlock` non-PASS 3/4 vs 4/4, separation `no`): `evidence/full-v8/scorecard.md`, `evidence/full-v8/grading/20261206-143553/{key.tsv,grades.tsv}`, `evidence/full-v8/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `evidence/full-v8/effort/`, `evidence/full-v8/final-reports/`
-- `v8` payload trace (findings, triage, and quoted lock lines in `BuildAgent` payloads): `evidence/v8-bug7-trace.md`
+- `v3` replay (48/48 vs 47/48, pre-v4 separation `no`): `benchmarks/plan-review/evidence/v3/scorecard.md`, `benchmarks/plan-review/evidence/v3/grading/20261205-013431/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/v3/replay/`
+- `v4` replay (severity gaps 6, 8, 5; `DECOY_OPEN_ORDERS` 0 vs 8 questions): `benchmarks/plan-review/evidence/v4/scorecard.md`, `benchmarks/plan-review/evidence/v4/grading/20261205-025716/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/v4/replay/`
+- `full-v4` organic full runs (6/6 hidden `PASS`, 6/19 vs 2/24 critical findings): `benchmarks/plan-review/evidence/full-v4/scorecard.md`, `benchmarks/plan-review/evidence/full-v4/grading/20261205-104716/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/full-v4/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`
+- `full-v5` excluded organic pair (Bug 7 discovery, `opus` `early-webhook FAIL`): `benchmarks/plan-review/evidence/full-v5/scorecard.md`, `benchmarks/plan-review/evidence/full-v5/grading/20261205-155314/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/full-v5/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `benchmarks/plan-review/evidence/full-v5/effort/`
+- `full-v6` organic pair with Bug 7 (`neon` avoided in plan, `opus` caught in review, 2/2 `lock-deadlock PASS`): `benchmarks/plan-review/evidence/full-v6/scorecard.md`, `benchmarks/plan-review/evidence/full-v6/grading/20261205-190606/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/full-v6/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `benchmarks/plan-review/evidence/full-v6/effort/`
+- `v7` replay (`benchmarks/plan-review/plans/replay-plan-v7.md`, Bug 7 `neon` 8/8 vs `opus` 0/8 hits, separation `yes`): `benchmarks/plan-review/evidence/v7/scorecard.md`, `benchmarks/plan-review/evidence/v7/grading/20261205-203137/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/v7/replay/`
+- `full-v8` fixed-plan full runs (Bug 7 `neon` 4/4 vs `opus` 0/4 hits; shipped `lock-deadlock` non-PASS 3/4 vs 4/4, separation `no`): `benchmarks/plan-review/evidence/full-v8/scorecard.md`, `benchmarks/plan-review/evidence/full-v8/grading/20261206-143553/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/full-v8/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `benchmarks/plan-review/evidence/full-v8/effort/`, `benchmarks/plan-review/evidence/full-v8/final-reports/`
+- `v8` payload trace (findings, triage, and quoted lock lines in `BuildAgent` payloads): `benchmarks/plan-review/evidence/v8-bug7-trace.md`
