@@ -30,7 +30,8 @@ This directory holds a scrubbed copy of the `~/.claude/` harness files used in t
 
 - `claude` - Claude Code CLI with access to Opus 5.5 (`--model opus`) for the AutoAgent planner in both arms and the in-family `PlanAgent` reviewer in the `opus` arm.
 - `agy` - Antigravity CLI logged in with access to `gemini-4-neon-high` (used as the `neon` arm reviewer and the blind grader) and `gemini-4-hydrogen-high` (used by `agent-run.sh` as the `agy` builder default).
-- `codex` - optional backup reviewer CLI (`review-chain` defaults `plan.backup` to `codex:gpt-6.1-sol:high`; not used by the A/B configs in `config/review-chain.*`).
+- `codex` - Codex CLI logged in with model `gpt-6.2-sol` listed in `~/.codex/models_cache.json` (used as the `codex` arm reviewer via `config/chains/codex.chain`).
+  Set `PREFLIGHT_SKIP_MODELS=1` to skip the model cache check in `bin/preflight.sh`.
 - `jq` - required by the kit scripts, `agent-review.sh`, `agent-quota.sh`, `agent-run.sh`, and `read-guard.sh`.
 - `node` - Node.js (>= 24 for the `orderdesk` fixture and `bin/scorecard.mjs`, and required by `hooks/gitnexus-gate.cjs`).
 - `shellcheck` - required only for running script lint checks.

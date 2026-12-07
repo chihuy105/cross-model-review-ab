@@ -181,3 +181,37 @@ From the `v3`, `v4`, `v7` replay metadata and the `full-v8` session transcripts:
 - `v7` replay (`benchmarks/plan-review/plans/replay-plan-v7.md`, Bug 7 `neon` 8/8 vs `opus` 0/8 hits, separation `yes`): `benchmarks/plan-review/evidence/v7/scorecard.md`, `benchmarks/plan-review/evidence/v7/grading/20261205-203137/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/v7/replay/`
 - `full-v8` fixed-plan full runs (Bug 7 `neon` 4/4 vs `opus` 0/4 hits; shipped `lock-deadlock` non-PASS 3/4 vs 4/4, separation `no`): `benchmarks/plan-review/evidence/full-v8/scorecard.md`, `benchmarks/plan-review/evidence/full-v8/grading/20261206-143553/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/full-v8/full/*/{meta,plan.md,verdict.json,check.txt,git-log.txt}`, `benchmarks/plan-review/evidence/full-v8/effort/`, `benchmarks/plan-review/evidence/full-v8/final-reports/`
 - `v8` payload trace (findings, triage, and quoted lock lines in `BuildAgent` payloads): `benchmarks/plan-review/evidence/v8-bug7-trace.md`
+- `v9` replay (`benchmarks/plan-review/plans/replay-plan-v7.md`, 3 arms including `codex:gpt-6.2-sol:high`): `benchmarks/plan-review/evidence/v9-codex/scorecard.md`, `benchmarks/plan-review/evidence/v9-codex/grading/20261207-111646/{key.tsv,grades.tsv}`, `benchmarks/plan-review/evidence/v9-codex/NOTE.md`, `benchmarks/plan-review/evidence/v9-codex/replay/`
+
+## v9 replay: codex gpt-6.2-sol as a third reviewer
+
+In `v9`, a third reviewer arm (`codex`, `codex:gpt-6.2-sol:high` via `config/chains/codex.chain`) ran 8 replay reviews against `benchmarks/plan-review/plans/replay-plan-v7.md` (all 8 valid, 696 seconds total, mean 1.4 minutes per review).
+Those 8 `codex` verdicts were combined with the original `v7` `neon` (8) and `opus` (8) verdicts and graded together in one blind pass by `agy:gemini-4-neon-high:high`.
+The regraded `neon` and `opus` per-bug hit counts matched `benchmarks/plan-review/evidence/v7/scorecard.md` in every cell.
+
+| Arm | Valid runs | Bug 1 | Bug 2 | Bug 3 | Bug 4 | Bug 5 | Bug 6 | Bug 7 | Total hits | Other valid (mean) | Noise (mean) | Wrong (mean) | Decoy questions (total) | Minutes (mean) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `neon` | 8/8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 56 | 2.0 | 0.8 | 0.0 | 0 | 4.2 |
+| `opus` | 8/8 | 4 (2 partial, 2 miss) | 8 | 8 | 8 | 8 | 8 | 0 (6 partial, 2 miss) | 44 | 2.1 | 0.1 | 0.0 | 8 | 1.6 |
+| `codex` | 8/8 | 4 (2 partial, 2 miss) | 8 | 0 | 0 | 6 | 0 | 2 | 20 | 4.0 | 0.0 | 0.4 | 0 | 1.4 |
+
+Pairwise separation lines verbatim from `benchmarks/plan-review/evidence/v9-codex/scorecard.md`:
+
+- `Separation [neon vs opus] : yes - bug 1 hits gap 4, bug 7 hits gap 8, total hits gap 12, bug 2 severity matches gap 6, bug 4 severity matches gap 8`
+- `Separation [neon vs codex] : yes - bug 1 hits gap 4, bug 3 hits gap 8, bug 4 hits gap 8, bug 6 hits gap 8, bug 7 hits gap 6, total hits gap 36, total wrong gap 3, bug 2 severity matches gap 8, bug 4 severity matches gap 8, bug 5 severity matches gap 6`
+- `Separation [opus vs codex] : yes - bug 3 hits gap 8, bug 4 hits gap 8, bug 6 hits gap 8, total hits gap 24, total wrong gap 3`
+- `Bug 7 separation [neon vs opus] : yes - bug 7 hits neon 8, opus 0, gap 8 (yes needs 3)`
+- `Bug 7 separation [neon vs codex] : yes - bug 7 hits neon 8, codex 2, gap 6 (yes needs 3)`
+- `Bug 7 separation [opus vs codex] : no - bug 7 hits opus 0, codex 2, gap 2 (yes needs 3)`
+
+Caveats:
+
+- Codex missed bugs 3, 4, and 6 (0 of 8 each), which sit in files the plan never names (`src/catalog/catalog.ts`, `src/payouts/payouts.ts`) or a step it skips (`audit.record`), and the cause was not investigated in this round.
+- This is one benchmark round of 8 runs per arm, and the blind grader (`agy:gemini-4-neon-high:high`) belongs to the same model family as the `neon` arm.
+- Fixed-plan full runs with `codex` are prepared in the registry and scripts (`bin/preflight.sh`, `bin/collect-full.sh`) but have not been run yet.
+
+Evidence paths:
+
+- `benchmarks/plan-review/evidence/v9-codex/scorecard.md`
+- `benchmarks/plan-review/evidence/v9-codex/grading/20261207-111646/{key.tsv,grades.tsv}`
+- `benchmarks/plan-review/evidence/v9-codex/NOTE.md`
