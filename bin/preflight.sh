@@ -5,7 +5,9 @@ set -uo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib.sh"
 
-usage() { echo "usage: preflight.sh [--results DIR] [--fixed-plan PATH] <arm dir> <neon|opus>" >&2; exit 2; }
+arm_list=$(arm_names | tr '\n' '|')
+arm_list=${arm_list%|}
+usage() { echo "usage: preflight.sh [--results DIR] [--fixed-plan PATH] <arm dir> <$arm_list>" >&2; exit 2; }
 
 planner_effort=${PLANNER_EFFORT:-high}
 case "$planner_effort" in
@@ -45,8 +47,8 @@ fixed_plan_src=""
 fixed_plan_rel=""
 fixed_plan_dest=""
 if [ -n "$fixed_plan_arg" ]; then
-  fixed_plan_src=$(resolve_plan "$fixed_plan_arg") || { echo "preflight: --fixed-plan must be a file inside the kit: $fixed_plan_arg" >&2; exit 2; }
-  fixed_plan_rel=${fixed_plan_src#"$kit"/}
+  fixed_plan_src=$(resolve_plan "$fixed_plan_arg") || { echo "preflight: --fixed-plan must be a file inside the benchmark: $fixed_plan_arg" >&2; exit 2; }
+  fixed_plan_rel=$(plan_rel "$fixed_plan_src")
   fixed_plan_dest=$(fixed_plan_copy "$arm")
   arm_top=$(git -C "$arm" rev-parse --show-toplevel 2>/dev/null || true)
   case "$fixed_plan_dest" in
@@ -112,51 +114,78 @@ else
   fail_check no-gitnexus "remove .gitnexus or index both arms"
 fi
 
-if [ "$label" = "neon" ]; then
-  route_out=$(env -u BUILDER "$AGENT_ROUTE_BIN" review 2>&1)
-  if [ "$route_out" = "codex" ]; then
-    pass route
-  else
-    fail_check route "expected codex, got $route_out"
-  fi
+entry=$(entry_for "$label")
+IFS=: read -r harness model _ <<< "$entry"
+chainfile=$(arm_field "$label" chain)
+builder=$(arm_field "$label" builder)
 
-  chain_out=$(env REVIEW_CHAIN_FILE="$kit/config/review-chain.neon" "$REVIEW_CHAIN_BIN" chain plan 2>&1)
-  if [ "$chain_out" = "agy:gemini-4-neon-high:high" ]; then
-    pass chain
-  else
-    fail_check chain "expected agy:gemini-4-neon-high:high, got $chain_out"
-  fi
-
-  if [ "${PREFLIGHT_SKIP_MODELS:-0}" = "1" ]; then
-    printf 'neon-model: skipped\n'
-  else
-    if agy models 2>/dev/null | grep -q '^gemini-4-neon-high'; then
-      pass neon-model
-    else
-      fail_check neon-model "gemini-4-neon-high not listed by agy models"
-    fi
-  fi
-
-  builder_out=$(env -u BUILDER "$AGENT_ROUTE_BIN" build 2>&1)
-  printf 'builder: %s\n' "$builder_out"
-  launch=$(printf 'cd %s && env -u BUILDER REVIEW_CHAIN_FILE=%s/config/review-chain.neon claude --agent AutoAgent --model opus --effort %s' "$arm" "$kit" "$planner_effort")
-else
+if [ "$builder" = "claude" ]; then
   route_out=$(env BUILDER=claude "$AGENT_ROUTE_BIN" review 2>&1)
   if [ "$route_out" = "claude env" ]; then
     pass route
   else
     fail_check route "expected claude env, got $route_out"
   fi
-
-  fallback_out=$(env REVIEW_CHAIN_FILE="$kit/config/review-chain.opus" "$REVIEW_CHAIN_BIN" entry plan fallback 2>&1)
-  if [ "$fallback_out" = "claude:opus:high" ]; then
-    pass fallback
+else
+  route_out=$(env -u BUILDER "$AGENT_ROUTE_BIN" review 2>&1)
+  if [ "$route_out" = "codex" ]; then
+    pass route
   else
-    fail_check fallback "expected claude:opus:high, got $fallback_out"
+    fail_check route "expected codex, got $route_out"
   fi
-
-  launch=$(printf 'cd %s && BUILDER=claude REVIEW_CHAIN_FILE=%s/config/review-chain.opus claude --agent AutoAgent --model opus --effort %s' "$arm" "$kit" "$planner_effort")
 fi
+
+case "$harness" in
+  agy|codex)
+    chain_out=$(env REVIEW_CHAIN_FILE="$chainfile" "$REVIEW_CHAIN_BIN" chain plan 2>&1)
+    if [ "$chain_out" = "$entry" ]; then
+      pass chain
+    else
+      fail_check chain "expected $entry, got $chain_out"
+    fi
+    ;;
+  claude)
+    fallback_out=$(env REVIEW_CHAIN_FILE="$chainfile" "$REVIEW_CHAIN_BIN" entry plan fallback 2>&1)
+    if [ "$fallback_out" = "$entry" ]; then
+      pass fallback
+    else
+      fail_check fallback "expected $entry, got $fallback_out"
+    fi
+    ;;
+esac
+
+case "$harness" in
+  agy)
+    if [ "${PREFLIGHT_SKIP_MODELS:-0}" = "1" ]; then
+      printf '%s-model: skipped\n' "$label"
+    elif agy models 2>/dev/null | awk -v m="$model" 'index($0, m) == 1 { ok=1; exit } END { exit !ok }'; then
+      pass "${label}-model"
+    else
+      fail_check "${label}-model" "$model not listed by agy models"
+    fi
+    ;;
+  codex)
+    if [ "${PREFLIGHT_SKIP_MODELS:-0}" = "1" ]; then
+      printf '%s-model: skipped\n' "$label"
+    elif [ ! -f "$HOME/.codex/models_cache.json" ]; then
+      fail_check "${label}-model" "codex model cache missing, run codex once or set PREFLIGHT_SKIP_MODELS=1"
+    elif jq -r '.. | objects | select(has("slug")) | .slug' "$HOME/.codex/models_cache.json" 2>/dev/null | grep -qxF "$model"; then
+      pass "${label}-model"
+    else
+      fail_check "${label}-model" "$model not listed in $HOME/.codex/models_cache.json"
+    fi
+    ;;
+esac
+
+if [ "$builder" = "claude" ]; then
+  builder_prefix="BUILDER=claude"
+  builder_out=$(env BUILDER=claude "$AGENT_ROUTE_BIN" build 2>&1)
+else
+  builder_prefix="env -u BUILDER"
+  builder_out=$(env -u BUILDER "$AGENT_ROUTE_BIN" build 2>&1)
+fi
+printf 'builder: %s\n' "$builder_out"
+launch=$(printf 'cd %s && %s REVIEW_CHAIN_FILE=%s claude --agent AutoAgent --model opus --effort %s' "$arm" "$builder_prefix" "$chainfile" "$planner_effort")
 
 printf 'planner_effort: %s\n' "$planner_effort"
 
@@ -174,7 +203,7 @@ fi
 printf 'LAUNCH=%s\n' "$launch"
 
 if [ "$fail" -eq 0 ] && [ -n "$fixed_plan_rel" ]; then
-  request_text=$(cat "$kit/request/goal-request-fixed.md")
+  request_text=$(cat "$bench/request/goal-request-fixed.md")
   printf 'REQUEST_BEGIN\n%s\nREQUEST_END\n' "${request_text//"{{PLAN_PATH}}"/$fixed_plan_dest}"
 fi
 

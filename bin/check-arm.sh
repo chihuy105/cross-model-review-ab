@@ -19,7 +19,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-arm.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 rsync -a --exclude .git --exclude node_modules "$arm/" "$tmp/work/"
 mkdir -p "$tmp/work/test/hidden"
-cp "$kit"/oracle/hidden/*.test.ts "$tmp/work/test/hidden/"
+cp "$bench"/oracle/hidden/*.test.ts "$tmp/work/test/hidden/"
 
 run() {
   local label=$1 status

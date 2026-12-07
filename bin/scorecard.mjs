@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const kitRoot = path.resolve(scriptDir, '..');
-const answerKeyPath = path.join(kitRoot, 'oracle', 'answer-key.md');
+const benchRoot = path.join(kitRoot, 'benchmarks', process.env.BENCH || 'plan-review');
+const answerKeyPath = path.join(benchRoot, 'oracle', 'answer-key.md');
 
 const gradingDir = process.argv[2];
 const resultsDir = process.argv[3];
@@ -532,7 +533,7 @@ for (const run of fullRuns) {
   }
 }
 if (shippedLabels.length === 0) {
-  for (const file of listFiles(path.join(kitRoot, 'oracle', 'hidden'), '.test.ts')) {
+  for (const file of listFiles(path.join(benchRoot, 'oracle', 'hidden'), '.test.ts')) {
     shippedLabels.push(path.basename(file, '.test.ts'));
   }
 }

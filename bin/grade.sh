@@ -151,16 +151,16 @@ run_grade_attempt() {
 while IFS=$'\t' read -r id kind _ _ mode plan_ref; do
   [ -n "$id" ] || continue
   if [ "$kind" = "verdict" ]; then
-    mode_prompt="$kit/oracle/grader-findings.md"
+    mode_prompt="$bench/oracle/grader-findings.md"
   else
-    mode_prompt="$kit/oracle/grader-plan.md"
+    mode_prompt="$bench/oracle/grader-plan.md"
   fi
 
   prompt_file="$out/items/$id.prompt"
   {
     cat "$mode_prompt"
     printf '\n## Answer key\n\n'
-    cat "$kit/oracle/answer-key.md"
+    cat "$bench/oracle/answer-key.md"
     printf '\n## Input\n\n'
     cat "$out/items/$id.input"
   } > "$prompt_file"

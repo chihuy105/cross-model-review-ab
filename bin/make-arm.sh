@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-kit=$(cd "$(dirname "$0")/.." && pwd -P)
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib.sh"
 [ $# -eq 1 ] || { echo "usage: make-arm.sh <dest>" >&2; exit 2; }
 dest=$1
 [ -e "$dest" ] && { echo "make-arm: $dest already exists" >&2; exit 2; }
 mkdir -p "$(dirname "$dest")"
 dest="$(cd "$(dirname "$dest")" && pwd -P)/$(basename "$dest")"
-cp -R "$kit/fixture" "$dest"
+cp -R "$bench/fixture" "$dest"
 
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_AUTHOR_NAME="Orderdesk Dev" GIT_AUTHOR_EMAIL="dev@orderdesk.example"

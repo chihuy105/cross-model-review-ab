@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-cd "$(cd "$(dirname "$0")/../.." && pwd -P)" || exit 1
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 P=$1
 R="$(pwd -P)/results/full-v8"
 C=${ARM_PARENT:-$HOME/ab-review-arms}

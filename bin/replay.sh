@@ -5,10 +5,12 @@ set -uo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib.sh"
 
-usage() { echo "usage: replay.sh [--runs N] [--arms \"neon opus\"] [--results DIR] [--plan PATH]" >&2; exit 2; }
+default_arms=$(arm_names | tr '\n' ' ')
+default_arms=${default_arms% }
+usage() { echo "usage: replay.sh [--runs N] [--arms \"$default_arms\"] [--results DIR] [--plan PATH]" >&2; exit 2; }
 
 runs=3
-arms="neon opus"
+arms=$default_arms
 results="$kit/results"
 plan_arg="plans/replay-plan.md"
 
@@ -41,8 +43,8 @@ done
 
 brief_file="$REVIEW_BRIEF_DIR/reviewer-brief.md"
 schema_file="$REVIEW_BRIEF_DIR/verdict.schema.json"
-plan_file=$(resolve_plan "$plan_arg") || { echo "replay: plan must be a file inside the kit: $plan_arg" >&2; exit 1; }
-plan_rel=${plan_file#"$kit"/}
+plan_file=$(resolve_plan "$plan_arg") || { echo "replay: plan must be a file inside the benchmark: $plan_arg" >&2; exit 1; }
+plan_rel=$(plan_rel "$plan_file")
 for f in "$brief_file" "$schema_file" "$plan_file"; do
   if [ ! -f "$f" ]; then
     echo "replay: missing required file: $f" >&2
@@ -65,17 +67,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 round=1
+n=${#arm_list[@]}
 while [ "$round" -le "$runs" ]; do
   ordered=()
-  if [ $((round % 2)) -eq 1 ]; then
-    ordered=("${arm_list[@]}")
-  else
-    i=$((${#arm_list[@]} - 1))
-    while [ "$i" -ge 0 ]; do
-      ordered+=("${arm_list[$i]}")
-      i=$((i - 1))
-    done
-  fi
+  shift=$(( (round - 1) % n ))
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    ordered+=("${arm_list[$(((i + shift) % n))]}")
+    i=$((i + 1))
+  done
 
   for arm in "${ordered[@]}"; do
     label="${arm}-${round}"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 W=${WORK_DIR:-/tmp/ab-v8}
-R="$(cd "$(dirname "$0")/../.." && pwd -P)/results/full-v8/effort"
+R="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)/results/full-v8/effort"
 read NA PNE OA POE < "$W/pair8-$1.txt"
 for x in "$NA $PNE" "$OA $POE"; do set -- $x
   line=$(herdr pane read "$2" --lines 40 --source recent-unwrapped | grep -m1 "with medium effort")

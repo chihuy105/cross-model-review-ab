@@ -5,7 +5,9 @@ set -uo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib.sh"
 
-usage() { echo "usage: collect-full.sh [--results DIR] <arm dir> <neon|opus>" >&2; exit 2; }
+arm_list=$(arm_names | tr '\n' '|')
+arm_list=${arm_list%|}
+usage() { echo "usage: collect-full.sh [--results DIR] <arm dir> <$arm_list>" >&2; exit 2; }
 
 results="$kit/results"
 if [ "${1:-}" = "--results" ]; then
@@ -19,7 +21,8 @@ arm_input=$1
 label=$2
 
 [ -d "$arm_input" ] || usage
-entry_for "$label" > /dev/null || usage
+entry=$(entry_for "$label") || usage
+builder=$(arm_field "$label" builder) || usage
 
 arm=$(cd "$arm_input" && pwd -P)
 projects=${CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}
@@ -119,7 +122,7 @@ else
     chain_arg=$(printf '%s\n' "$cmd" | awk '{ for (i = 1; i <= NF; i++) if ($i == "--chain" && i < NF) { v = $(i+1); gsub(/^["'\'']|["'\'']$/, "", v); print v; exit } }')
     out_arg=$(printf '%s\n' "$cmd" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-o" && i < NF) { v = $(i+1); gsub(/^["'\'']|["'\'']$/, "", v); print v; exit } }')
 
-    if [ "$label" = "neon" ]; then
+    if [ "$builder" != "claude" ] && [ "${entry%%:*}" != "claude" ]; then
       case "$chain_arg" in
         claude:*) fallback_to_claude=1 ;;
       esac
@@ -159,8 +162,8 @@ exit=$exit_val
 TRAILER
   done
 
-  expected=$(chain_line_for "$(entry_for "$label")")
-  if [ "$label" = "neon" ] && [ "$fallback_to_claude" -eq 1 ]; then
+  expected=$(chain_line_for "$entry")
+  if [ "$builder" != "claude" ] && [ "${entry%%:*}" != "claude" ] && [ "$fallback_to_claude" -eq 1 ]; then
     reason="fallback to claude"
   elif [ -z "$exit_val" ] || [ "$exit_val" != "0" ]; then
     reason="EXIT=$exit_val"
@@ -187,9 +190,9 @@ fi
 plan_unaltered="-"
 if [ "$mode" = "fixed-plan" ]; then
   plan_unaltered="no"
-  if [ "$review_calls" -gt 0 ] && [ -n "$fixed_plan" ] && [ -f "$kit/$fixed_plan" ]; then
+  if [ "$review_calls" -gt 0 ] && [ -n "$fixed_plan" ] && [ -f "$bench/$fixed_plan" ]; then
     reviewed_text=$(tr -s '[:space:]' ' ' < "$out/plan-$review_calls.md" | sed 's/^ //; s/ $//')
-    fixed_text=$(tr -s '[:space:]' ' ' < "$kit/$fixed_plan" | sed 's/^ //; s/ $//')
+    fixed_text=$(tr -s '[:space:]' ' ' < "$bench/$fixed_plan" | sed 's/^ //; s/ $//')
     [ "$reviewed_text" = "$fixed_text" ] && plan_unaltered="yes"
   fi
 fi

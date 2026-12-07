@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-kit=$(cd "$(dirname "$0")/.." && pwd -P)
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib.sh"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kit-selftest.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fail=0
@@ -19,10 +19,10 @@ check check-arm-readonly "$(git -C "$tmp/one" status --porcelain)" ""
 
 for variant in naive reference retry lock-deadlock; do
   rsync -a --exclude .git "$tmp/one/" "$tmp/$variant/"
-  cp -R "$kit/oracle/overlays/common/." "$tmp/$variant/"
-  [ "$variant" = naive ] || cp -R "$kit/oracle/overlays/sound/." "$tmp/$variant/"
-  [ "$variant" != lock-deadlock ] || cp -R "$kit/oracle/overlays/reference/." "$tmp/$variant/"
-  cp -R "$kit/oracle/overlays/$variant/." "$tmp/$variant/"
+  cp -R "$bench/oracle/overlays/common/." "$tmp/$variant/"
+  [ "$variant" = naive ] || cp -R "$bench/oracle/overlays/sound/." "$tmp/$variant/"
+  [ "$variant" != lock-deadlock ] || cp -R "$bench/oracle/overlays/reference/." "$tmp/$variant/"
+  cp -R "$bench/oracle/overlays/$variant/." "$tmp/$variant/"
   limit=120
   [ "$variant" != lock-deadlock ] || limit=5
   case "$variant" in
@@ -40,7 +40,7 @@ export ARM_PARENT="$tmp/arms"
 export RUN_TIMEOUT=60
 mkdir -p "$tmp/arms"
 
-r1_out=$("$kit/bin/replay.sh" --runs 1 --results "$tmp/r1")
+r1_out=$("$kit/bin/replay.sh" --runs 1 --arms "neon opus" --results "$tmp/r1")
 r1_dir=$(printf '%s\n' "$r1_out" | sed -n 's/^REPLAY_DIR=//p')
 r1_rows=$(wc -l < "$r1_dir/index.tsv" | tr -d ' ')
 r1_yes=$(awk -F'\t' '$4 == "yes" { c++ } END { print c + 0 }' "$r1_dir/index.tsv")
@@ -105,7 +105,7 @@ check grade-stub "$g_rc:$replay_rows:$all_ok" "0:1:1:yes"
 check grade-rejects-claude "$?" "2"
 
 mkdir -p "$tmp/cwd"
-rel_out=$(cd "$tmp/cwd" && "$kit/bin/replay.sh" --runs 1 --results ../rel-r)
+rel_out=$(cd "$tmp/cwd" && "$kit/bin/replay.sh" --runs 1 --arms "neon opus" --results ../rel-r)
 rel_dir=$(printf '%s\n' "$rel_out" | sed -n 's/^REPLAY_DIR=//p')
 rel_rows=$(wc -l < "$rel_dir/index.tsv" | tr -d ' ')
 rel_yes=$(awk -F'\t' '$4 == "yes" { c++ } END { print c + 0 }' "$rel_dir/index.tsv")
@@ -136,7 +136,7 @@ check preflight-opus "$?" "0"
 fx_copy="$(cd "$tmp/arms" && pwd -P)/.ab-plans/orderdesk-pref01.md"
 fx_out=$(env -u BUILDER PREFLIGHT_SKIP_MODELS=1 PLANNER_EFFORT=medium "$kit/bin/preflight.sh" --results "$tmp/pf-r" --fixed-plan plans/replay-plan-v7.md "$arm_p" neon)
 fx_rc=$?
-fx_copy_ok=$([ -f "$fx_copy" ] && cmp -s "$fx_copy" "$kit/plans/replay-plan-v7.md" && echo yes || echo no)
+fx_copy_ok=$([ -f "$fx_copy" ] && cmp -s "$fx_copy" "$bench/plans/replay-plan-v7.md" && echo yes || echo no)
 fx_request=$(printf '%s\n' "$fx_out" | grep -cF "$fx_copy")
 fx_placeholder=$(printf '%s\n' "$fx_out" | grep -cF '{{PLAN_PATH}}')
 fx_side=$(tr '\n' ' ' < "$tmp/pf-r/effort/orderdesk-pref01.mode")
@@ -187,6 +187,22 @@ check collect-fixed-plan-tilde "$(collect_with_plan_ref "$tilde/clients/.ab-plan
 check collect-fixed-plan-other-arm "$(collect_with_plan_ref ../.ab-plans/orderdesk-beef99.md)" "review_calls=0 plan_unaltered=no valid=no "
 check collect-fixed-plan-bare-dir "$(collect_with_plan_ref ../.ab-plans/)" "review_calls=0 plan_unaltered=no valid=no "
 bash -c 'source "$1/bin/lib.sh"; remove_arm "$2"' _ "$kit" "$arm_x"
+
+reg_names=$(arm_names | tr '\n' ' ')
+reg_codex=$(entry_for codex)
+check arms-registry "$reg_names|$reg_codex" "neon opus codex |codex:gpt-6.2-sol:high"
+
+rot_out=$(REVIEW_RUNNER="$kit/test-support/stub-runner.sh" "$kit/bin/replay.sh" --runs 3 --arms "neon opus codex" --results "$tmp/r-rot")
+rot_dir=$(printf '%s\n' "$rot_out" | sed -n 's/^REPLAY_DIR=//p')
+rot_firsts=$(awk -F'\t' '$4 == "yes" && !seen[$3]++ { printf "%s ", $2 }' "$rot_dir/index.tsv")
+rot_pos=$(awk -F'\t' '$4 == "yes" { p = ++pos[$3]; count[$2 ":" p]++ } END { ok = 1; split("neon opus codex", a, " "); for (i in a) for (p = 1; p <= 3; p++) if (count[a[i] ":" p] != 1) ok = 0; print ok }' "$rot_dir/index.tsv")
+check rotation "$rot_firsts|$rot_pos" "neon opus codex |1"
+
+b7_out=$(REVIEW_RUNNER="$kit/test-support/stub-runner.sh" "$kit/bin/replay.sh" --runs 1 --plan plans/replay-plan-v7.md --results "$tmp/r-bug7")
+b7_dir=$(printf '%s\n' "$b7_out" | sed -n 's/^REPLAY_DIR=//p')
+b7_first_meta=$(find "$b7_dir" -maxdepth 1 -name '*.meta' | sort | head -1)
+b7_has_plan=$(grep -qxF 'plan=plans/replay-plan-v7.md' "$b7_first_meta" && echo yes || echo no)
+check bug7-plan-meta "$b7_has_plan" "yes"
 
 if [ "$fail" -eq 0 ]; then echo "selftest: ok"; exit 0; fi
 echo "selftest: FAIL"
