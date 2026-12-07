@@ -13,7 +13,7 @@ const bugCount = hiddenLabels.length;
 
 const v7Plan = 'plans/replay-plan-v7.md';
 
-function buildReplayResults(runs) {
+function buildReplayResults(runs, extraEnv = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scorecard-replay-'));
   const results = path.join(root, 'results');
   const grading = path.join(results, 'grading', 't1');
@@ -38,11 +38,11 @@ function buildReplayResults(runs) {
   });
   fs.writeFileSync(path.join(grading, 'key.tsv'), `${keyRows.join('\n')}\n`);
   fs.writeFileSync(path.join(grading, 'grades.tsv'), `${gradeRows.join('\n')}\n`);
-  execFileSync('node', [scorecardBin, grading, results]);
+  execFileSync('node', [scorecardBin, grading, results], { env: { ...process.env, ...extraEnv } });
   return fs.readFileSync(path.join(results, 'scorecard.md'), 'utf8');
 }
 
-function buildResults(runs) {
+function buildResults(runs, extraEnv = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scorecard-test-'));
   const results = path.join(root, 'results');
   const grading = path.join(results, 'grading', 't1');
@@ -77,7 +77,7 @@ function buildResults(runs) {
   });
   fs.writeFileSync(path.join(grading, 'key.tsv'), `${keyRows.join('\n')}\n`);
   fs.writeFileSync(path.join(grading, 'grades.tsv'), `${gradeRows.join('\n')}\n`);
-  execFileSync('node', [scorecardBin, grading, results]);
+  execFileSync('node', [scorecardBin, grading, results], { env: { ...process.env, ...extraEnv } });
   return fs.readFileSync(path.join(results, 'scorecard.md'), 'utf8');
 }
 
@@ -550,4 +550,62 @@ test('relative column 4 paths in key.tsv resolve against the results directory',
   const fixed = fixedSummary(scorecard, 'neon');
   assert.equal(fixed.valid, '1/1');
   assert.equal(fixed.reviewerHits, 1);
+});
+
+test('3-arm replay produces Severity, Decoys, Separation and all pairwise verdict lines without Expected 2 arms', () => {
+  const scorecard = buildReplayResults([...v7Runs('codex', 8, 5), ...v7Runs('opus', 8, 1), ...v7Runs('neon', 8, 8)]);
+  assert.doesNotMatch(scorecard, /Expected 2 arms/);
+  assert.match(scorecard, /^## Severity$/m);
+  assert.match(scorecard, /^## Decoys$/m);
+  assert.match(scorecard, /^## Separation$/m);
+  for (const pair of ['[neon vs opus]', '[neon vs codex]', '[opus vs codex]']) {
+    assert.match(scorecard, new RegExp(`^Severity gap ${pair.replace(/[\[\]]/g, '\\$&')} :`, 'm'));
+    assert.match(scorecard, new RegExp(`^Separation ${pair.replace(/[\[\]]/g, '\\$&')} :`, 'm'));
+    assert.match(scorecard, new RegExp(`^Bug 7 separation ${pair.replace(/[\[\]]/g, '\\$&')} :`, 'm'));
+  }
+  assert.match(scorecard, /In full runs the builders are: neon default engine \(agy\), opus claude, codex default engine \(agy\)\./);
+  assert.match(scorecard, /Pairwise rule, fixed before any codex run:/);
+});
+
+test('3-arm full-run and fixed-plan scorecard renders 3-row summary tables and all 3 pair separation lines', () => {
+  const scorecard = buildResults([
+    ...armRuns('codex', [{ missed: [1, 2], grades: { 1: 'hit' } }, { missed: [3, 4], fail: [3] }, {}]),
+    ...armRuns('neon', [{ missed: [1, 2], grades: { 1: 'hit', 2: 'hit' } }, { missed: [3, 4], grades: { 3: 'hit', 4: 'hit' } }, {}]),
+    ...armRuns('opus', fourMisses),
+    ...fixedRuns('codex', lockFailing(1)),
+    ...fixedRuns('neon', cleanRuns(4)),
+    ...fixedRuns('opus', [...lockFailing(3), {}]),
+  ]);
+  const fullSummaryRows = scorecard
+    .split('| Arm | Valid runs | Planner misses M |')[1]
+    .split('\n\n')[0]
+    .split('\n')
+    .filter((line) => /^\| (neon|opus|codex) \|/.test(line));
+  assert.equal(fullSummaryRows.length, 3);
+  const fixedSummaryRows = scorecard
+    .split('| Arm | Valid runs | Build-broken runs |')[1]
+    .split('\n\n')[0]
+    .split('\n')
+    .filter((line) => /^\| (neon|opus|codex) \|/.test(line));
+  assert.equal(fixedSummaryRows.length, 3);
+  for (const pair of ['[neon vs opus]', '[neon vs codex]', '[opus vs codex]']) {
+    assert.match(scorecard, new RegExp(`^Full-run separation ${pair.replace(/[\[\]]/g, '\\$&')} :`, 'm'));
+    assert.match(scorecard, new RegExp(`^Fixed-plan bug 7 separation ${pair.replace(/[\[\]]/g, '\\$&')} :`, 'm'));
+  }
+});
+
+test('2-arm scorecard with real 3-arm arms.tsv emits no pair suffixes and no codex row', () => {
+  const realArmsEnv = { ARMS_FILE: path.join(kitRoot, 'config', 'arms.tsv') };
+  const replayCard = buildReplayResults([...v7Runs('neon', 8, 7), ...v7Runs('opus', 8, 4)], realArmsEnv);
+  assert.doesNotMatch(replayCard, /separation \[/i);
+  assert.doesNotMatch(replayCard, /^\| codex \|/m);
+  assert.match(replayCard, /^Separation : /m);
+  assert.match(replayCard, /^Bug 7 separation : /m);
+
+  const fullCard = buildResults([...armRuns('neon', fourMisses), ...armRuns('opus', fourMisses)], realArmsEnv);
+  assert.doesNotMatch(fullCard, /separation \[/i);
+  assert.doesNotMatch(fullCard, /^\| codex \|/m);
+  assert.match(fullCard, /^Full-run separation : /m);
+  assert.match(fullCard, /In full runs the builder differs:/);
+  assert.doesNotMatch(fullCard, /Pairwise rule, fixed before any codex run:/);
 });

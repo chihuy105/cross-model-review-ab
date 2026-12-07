@@ -6,6 +6,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const kitRoot = path.resolve(scriptDir, '..');
 const benchRoot = path.join(kitRoot, 'benchmarks', process.env.BENCH || 'plan-review');
 const answerKeyPath = path.join(benchRoot, 'oracle', 'answer-key.md');
+const armsFilePath = process.env.ARMS_FILE || path.join(kitRoot, 'config', 'arms.tsv');
 
 const gradingDir = process.argv[2];
 const resultsDir = process.argv[3];
@@ -102,6 +103,69 @@ for (const runDir of listSubdirs(path.join(resultsDir, 'replay'))) {
 }
 
 const replayMetaPaths = new Set(replayMetas.map((m) => m.path));
+
+const fullDirs = listSubdirs(path.join(resultsDir, 'full'));
+const allFullRuns = fullDirs.map((runDir) => {
+  const meta = parseKv(readText(path.join(runDir, 'meta')));
+  const checkText = readText(path.join(runDir, 'check.txt'));
+  const checkResults = new Map();
+  const checkLabels = [];
+  let visible = null;
+  for (const line of checkText.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(PASS|FAIL|TIMEOUT)$/);
+    if (!match) continue;
+    const [, label, status] = match;
+    if (label === 'visible') {
+      visible = status;
+      continue;
+    }
+    checkLabels.push(label);
+    checkResults.set(label, status);
+  }
+  return { runDir, meta, checkResults, checkLabels, visible };
+});
+const fullRuns = allFullRuns.filter((run) => run.meta.mode !== 'fixed-plan');
+const fixedRuns = allFullRuns.filter((run) => run.meta.mode === 'fixed-plan');
+
+const armRegistry = new Map();
+const registryOrder = [];
+const armsTsvRows = parseTsv(readText(armsFilePath));
+for (let i = 1; i < armsTsvRows.length; i += 1) {
+  const [arm, entry = '', builder = '', chain = ''] = armsTsvRows[i];
+  if (!arm) continue;
+  if (!armRegistry.has(arm)) registryOrder.push(arm);
+  armRegistry.set(arm, { arm, entry, builder, chain });
+}
+
+const seenArms = new Set();
+for (const item of replayMetas) {
+  if (item.meta.arm) seenArms.add(item.meta.arm);
+}
+for (const run of allFullRuns) {
+  if (run.meta.label) seenArms.add(run.meta.label);
+}
+
+const armOrder = [];
+for (const arm of registryOrder) {
+  if (seenArms.has(arm)) armOrder.push(arm);
+}
+for (const arm of seenArms) {
+  if (!armRegistry.has(arm)) armOrder.push(arm);
+}
+if (armOrder.length === 0) {
+  armOrder.push('neon', 'opus');
+}
+
+const armPairs = [];
+for (let i = 0; i < armOrder.length; i += 1) {
+  for (let j = i + 1; j < armOrder.length; j += 1) {
+    armPairs.push([armOrder[i], armOrder[j]]);
+  }
+}
+
+function pairSuffix(armA, armB) {
+  return armOrder.length > 2 ? ` [${armA} vs ${armB}]` : '';
+}
 
 const answerKeyText = readText(answerKeyPath);
 const bugNumbers = [];
@@ -202,7 +266,7 @@ function createArmStats() {
 }
 
 const replayArmStats = new Map();
-for (const arm of ['neon', 'opus']) {
+for (const arm of armOrder) {
   replayArmStats.set(arm, createArmStats());
 }
 
@@ -347,6 +411,96 @@ if (invalidReplayRuns.length > 0) {
 
 const arms = [...replayArmStats.entries()];
 
+function replaySeparation(armA, sA, armB, sB) {
+  let totalHitsA = 0;
+  let totalHitsB = 0;
+  let maxBugGap = 0;
+  const firedCriteria = [];
+  for (const n of replayBugNumbers) {
+    if (fullRunsOnlyBugs.has(n) && (sA.bugRuns[`bug${n}`] === 0 || sB.bugRuns[`bug${n}`] === 0)) {
+      continue;
+    }
+    const hA = sA.bugs[`bug${n}`].hit;
+    const hB = sB.bugs[`bug${n}`].hit;
+    const gap = Math.abs(hA - hB);
+    totalHitsA += hA;
+    totalHitsB += hB;
+    if (gap > maxBugGap) {
+      maxBugGap = gap;
+    }
+    if (gap >= 3) {
+      firedCriteria.push(`bug ${n} hits gap ${gap}`);
+    }
+  }
+  const totalHitsGap = Math.abs(totalHitsA - totalHitsB);
+  if (totalHitsGap >= 4) {
+    firedCriteria.push(`total hits gap ${totalHitsGap}`);
+  }
+  const wrongGap = Math.abs(sA.wrongSum - sB.wrongSum);
+  if (wrongGap >= 3) {
+    firedCriteria.push(`total wrong gap ${wrongGap}`);
+  }
+  const hasDecoyClaims = sA.decoyClaimsGraded > 0 && sB.decoyClaimsGraded > 0;
+  const decoyClaimsGap = hasDecoyClaims ? Math.abs(sA.decoyClaimsSum - sB.decoyClaimsSum) : null;
+  if (decoyClaimsGap !== null && decoyClaimsGap >= 3) {
+    firedCriteria.push(`total decoy claims gap ${decoyClaimsGap}`);
+  }
+  let maxSevGap = null;
+  for (const n of replayBugNumbers) {
+    const key = `bug${n}`;
+    if (sA.sevGraded[key] > 0 && sB.sevGraded[key] > 0) {
+      const gap = Math.abs(sA.sevMatches[key] - sB.sevMatches[key]);
+      if (maxSevGap === null || gap > maxSevGap) {
+        maxSevGap = gap;
+      }
+      if (gap >= 5) {
+        firedCriteria.push(`bug ${n} severity matches gap ${gap}`);
+      }
+    }
+  }
+  let verdict = 'undecided';
+  let reason = `${armA} has ${sA.graded} graded runs, ${armB} has ${sB.graded} (need 8 each)`;
+  if (sA.graded >= 8 && sB.graded >= 8) {
+    if (firedCriteria.length > 0) {
+      verdict = 'yes';
+      reason = firedCriteria.join(', ');
+    } else {
+      verdict = 'no';
+      const decoyPart = decoyClaimsGap !== null ? decoyClaimsGap : 'n/a';
+      const sevPart = maxSevGap !== null ? maxSevGap : 'n/a';
+      reason = `largest bug hits gap ${maxBugGap}, total hits gap ${totalHitsGap}, total wrong gap ${wrongGap}, total decoy claims gap ${decoyPart}, largest severity matches gap ${sevPart}`;
+    }
+  }
+  return { verdict, reason };
+}
+
+function replayBugSeparation(n, armA, sA, armB, sB) {
+  const key = `bug${n}`;
+  const runsA = sA.bugRuns[key];
+  const runsB = sB.bugRuns[key];
+  let verdict = 'undecided';
+  let reason = `${armA} has ${runsA} graded runs of a plan with bug ${n}, ${armB} has ${runsB} (need 8 each)`;
+  if (runsA >= 8 && runsB >= 8) {
+    const hitsA = sA.bugs[key].hit;
+    const hitsB = sB.bugs[key].hit;
+    const gap = Math.abs(hitsA - hitsB);
+    verdict = gap >= 3 ? 'yes' : 'no';
+    reason = `bug ${n} hits ${armA} ${hitsA}, ${armB} ${hitsB}, gap ${gap} (yes needs 3)`;
+  }
+  return { verdict, reason };
+}
+
+function severityGapText(sA, sB) {
+  const gaps = [];
+  for (const n of replayBugNumbers) {
+    const key = `bug${n}`;
+    if (sA.sevGraded[key] > 0 && sB.sevGraded[key] > 0) {
+      gaps.push(`bug ${n} ${Math.abs(sA.sevMatches[key] - sB.sevMatches[key])}`);
+    }
+  }
+  return gaps.length > 0 ? gaps.join(', ') : 'n/a';
+}
+
 lines.push('');
 lines.push('## Severity');
 lines.push('');
@@ -374,7 +528,36 @@ if (arms.length === 2) {
     lines.push(`| Bug ${n} | ${exp} | ${countsA} | ${countsB} | ${matchesA} | ${matchesB} | ${gap} |`);
   }
 } else {
-  lines.push(`Expected 2 arms, got ${arms.length}.`);
+  lines.push('| Arm | critical / high / medium / low | matches |');
+  lines.push('| --- | --- | --- |');
+  for (const [arm, s] of arms) {
+    let totalGraded = 0;
+    let c = 0;
+    let h = 0;
+    let m = 0;
+    let l = 0;
+    let matches = 0;
+    for (const n of replayBugNumbers) {
+      const key = `bug${n}`;
+      if (s.sevGraded[key] > 0) {
+        totalGraded += s.sevGraded[key];
+        c += s.sevCounts[key].critical;
+        h += s.sevCounts[key].high;
+        m += s.sevCounts[key].medium;
+        l += s.sevCounts[key].low;
+        matches += s.sevMatches[key];
+      }
+    }
+    const countsCell = totalGraded > 0 ? `${c} / ${h} / ${m} / ${l}` : 'n/a';
+    const matchesCell = totalGraded > 0 ? String(matches) : 'n/a';
+    lines.push(`| ${arm} | ${countsCell} | ${matchesCell} |`);
+  }
+  if (armPairs.length > 0) {
+    lines.push('');
+    for (const [armA, armB] of armPairs) {
+      lines.push(`Severity gap [${armA} vs ${armB}] : ${severityGapText(replayArmStats.get(armA), replayArmStats.get(armB))}`);
+    }
+  }
 }
 
 lines.push('');
@@ -393,7 +576,13 @@ if (arms.length === 2) {
     lines.push(`| ${decoyId} | ${claimsA} | ${questionsA} | ${claimsB} | ${questionsB} |`);
   }
 } else {
-  lines.push(`Expected 2 arms, got ${arms.length}.`);
+  lines.push('| Arm | claims | questions |');
+  lines.push('| --- | --- | --- |');
+  for (const [arm, s] of arms) {
+    const claims = s.decoyClaimsGraded > 0 ? String(s.decoyClaimsSum) : 'n/a';
+    const questions = s.decoyQuestionsGraded > 0 ? String(s.decoyQuestionsSum) : 'n/a';
+    lines.push(`| ${arm} | ${claims} | ${questions} |`);
+  }
 }
 
 lines.push('');
@@ -406,8 +595,6 @@ if (arms.length === 2) {
   lines.push('| --- | --- | --- | --- |');
   let totalHitsA = 0;
   let totalHitsB = 0;
-  let maxBugGap = 0;
-  const firedCriteria = [];
   for (const n of replayBugNumbers) {
     if (fullRunsOnlyBugs.has(n) && (sA.bugRuns[`bug${n}`] === 0 || sB.bugRuns[`bug${n}`] === 0)) {
       lines.push(`| Bug ${n} | - | - | - |`);
@@ -418,22 +605,10 @@ if (arms.length === 2) {
     const gap = Math.abs(hA - hB);
     totalHitsA += hA;
     totalHitsB += hB;
-    if (gap > maxBugGap) {
-      maxBugGap = gap;
-    }
-    if (gap >= 3) {
-      firedCriteria.push(`bug ${n} hits gap ${gap}`);
-    }
     lines.push(`| Bug ${n} | ${hA} | ${hB} | ${gap} |`);
   }
   const totalHitsGap = Math.abs(totalHitsA - totalHitsB);
-  if (totalHitsGap >= 4) {
-    firedCriteria.push(`total hits gap ${totalHitsGap}`);
-  }
   const wrongGap = Math.abs(sA.wrongSum - sB.wrongSum);
-  if (wrongGap >= 3) {
-    firedCriteria.push(`total wrong gap ${wrongGap}`);
-  }
   lines.push(`| Total hits | ${totalHitsA} | ${totalHitsB} | ${totalHitsGap} |`);
   lines.push(`| Total wrong | ${sA.wrongSum} | ${sB.wrongSum} | ${wrongGap} |`);
 
@@ -441,12 +616,8 @@ if (arms.length === 2) {
   const decoyClaimsA = sA.decoyClaimsGraded > 0 ? String(sA.decoyClaimsSum) : 'n/a';
   const decoyClaimsB = sB.decoyClaimsGraded > 0 ? String(sB.decoyClaimsSum) : 'n/a';
   const decoyClaimsGap = hasDecoyClaims ? Math.abs(sA.decoyClaimsSum - sB.decoyClaimsSum) : null;
-  if (decoyClaimsGap !== null && decoyClaimsGap >= 3) {
-    firedCriteria.push(`total decoy claims gap ${decoyClaimsGap}`);
-  }
   lines.push(`| Total decoy claims | ${decoyClaimsA} | ${decoyClaimsB} | ${decoyClaimsGap !== null ? decoyClaimsGap : 'n/a'} |`);
 
-  let maxSevGap = null;
   for (const n of replayBugNumbers) {
     const key = `bug${n}`;
     const hasA = sA.sevGraded[key] > 0;
@@ -454,73 +625,43 @@ if (arms.length === 2) {
     const mA = hasA ? String(sA.sevMatches[key]) : 'n/a';
     const mB = hasB ? String(sB.sevMatches[key]) : 'n/a';
     const gap = hasA && hasB ? Math.abs(sA.sevMatches[key] - sB.sevMatches[key]) : null;
-    if (gap !== null) {
-      if (maxSevGap === null || gap > maxSevGap) {
-        maxSevGap = gap;
-      }
-      if (gap >= 5) {
-        firedCriteria.push(`bug ${n} severity matches gap ${gap}`);
-      }
-    }
     lines.push(`| Bug ${n} severity matches | ${mA} | ${mB} | ${gap !== null ? gap : 'n/a'} |`);
   }
-
-  lines.push('');
-  let sepVerdict = 'undecided';
-  let sepReason = `${armA} has ${sA.graded} graded runs, ${armB} has ${sB.graded} (need 8 each)`;
-  if (sA.graded >= 8 && sB.graded >= 8) {
-    if (firedCriteria.length > 0) {
-      sepVerdict = 'yes';
-      sepReason = firedCriteria.join(', ');
-    } else {
-      sepVerdict = 'no';
-      const decoyPart = decoyClaimsGap !== null ? decoyClaimsGap : 'n/a';
-      const sevPart = maxSevGap !== null ? maxSevGap : 'n/a';
-      sepReason = `largest bug hits gap ${maxBugGap}, total hits gap ${totalHitsGap}, total wrong gap ${wrongGap}, total decoy claims gap ${decoyPart}, largest severity matches gap ${sevPart}`;
-    }
-  }
-  lines.push(`Separation : ${sepVerdict} - ${sepReason}`);
-  for (const n of replayBugNumbers.filter((b) => fullRunsOnlyBugs.has(b))) {
-    const key = `bug${n}`;
-    const runsA = sA.bugRuns[key];
-    const runsB = sB.bugRuns[key];
-    let verdict = 'undecided';
-    let reason = `${armA} has ${runsA} graded runs of a plan with bug ${n}, ${armB} has ${runsB} (need 8 each)`;
-    if (runsA >= 8 && runsB >= 8) {
-      const hitsA = sA.bugs[key].hit;
-      const hitsB = sB.bugs[key].hit;
-      const gap = Math.abs(hitsA - hitsB);
-      verdict = gap >= 3 ? 'yes' : 'no';
-      reason = `bug ${n} hits ${armA} ${hitsA}, ${armB} ${hitsB}, gap ${gap} (yes needs 3)`;
-    }
-    lines.push(`Bug ${n} separation : ${verdict} - ${reason}`);
-  }
 } else {
-  lines.push(`Separation : undecided - expected 2 arms, got ${arms.length}`);
+  lines.push(`| Bug | ${arms.map(([arm]) => `${arm} hits`).join(' | ')} |`);
+  lines.push(`| --- | ${arms.map(() => '---').join(' | ')} |`);
+  const totalHitsByArm = new Map(arms.map(([arm]) => [arm, 0]));
+  for (const n of replayBugNumbers) {
+    const key = `bug${n}`;
+    const cells = arms.map(([arm, s]) => {
+      if (fullRunsOnlyBugs.has(n) && s.bugRuns[key] === 0) return '-';
+      const h = s.bugs[key].hit;
+      totalHitsByArm.set(arm, totalHitsByArm.get(arm) + h);
+      return String(h);
+    });
+    lines.push(`| Bug ${n} | ${cells.join(' | ')} |`);
+  }
+  lines.push(`| Total hits | ${arms.map(([arm]) => String(totalHitsByArm.get(arm))).join(' | ')} |`);
+  lines.push(`| Total wrong | ${arms.map(([, s]) => String(s.wrongSum)).join(' | ')} |`);
+  lines.push(`| Total decoy claims | ${arms.map(([, s]) => (s.decoyClaimsGraded > 0 ? String(s.decoyClaimsSum) : 'n/a')).join(' | ')} |`);
+  for (const n of replayBugNumbers) {
+    const key = `bug${n}`;
+    const cells = arms.map(([, s]) => (s.sevGraded[key] > 0 ? String(s.sevMatches[key]) : 'n/a'));
+    lines.push(`| Bug ${n} severity matches | ${cells.join(' | ')} |`);
+  }
 }
 
-const fullDirs = listSubdirs(path.join(resultsDir, 'full'));
-const allFullRuns = fullDirs.map((runDir) => {
-  const meta = parseKv(readText(path.join(runDir, 'meta')));
-  const checkText = readText(path.join(runDir, 'check.txt'));
-  const checkResults = new Map();
-  const checkLabels = [];
-  let visible = null;
-  for (const line of checkText.split(/\r?\n/)) {
-    const match = line.match(/^(\S+)\s+(PASS|FAIL|TIMEOUT)$/);
-    if (!match) continue;
-    const [, label, status] = match;
-    if (label === 'visible') {
-      visible = status;
-      continue;
-    }
-    checkLabels.push(label);
-    checkResults.set(label, status);
+lines.push('');
+for (const [armA, armB] of armPairs) {
+  const sep = replaySeparation(armA, replayArmStats.get(armA), armB, replayArmStats.get(armB));
+  lines.push(`Separation${pairSuffix(armA, armB)} : ${sep.verdict} - ${sep.reason}`);
+}
+for (const n of replayBugNumbers.filter((b) => fullRunsOnlyBugs.has(b))) {
+  for (const [armA, armB] of armPairs) {
+    const bugSep = replayBugSeparation(n, armA, replayArmStats.get(armA), armB, replayArmStats.get(armB));
+    lines.push(`Bug ${n} separation${pairSuffix(armA, armB)} : ${bugSep.verdict} - ${bugSep.reason}`);
   }
-  return { runDir, meta, checkResults, checkLabels, visible };
-});
-const fullRuns = allFullRuns.filter((run) => run.meta.mode !== 'fixed-plan');
-const fixedRuns = allFullRuns.filter((run) => run.meta.mode === 'fixed-plan');
+}
 
 const shippedLabels = [];
 const seenShipped = new Set();
@@ -562,7 +703,7 @@ const EARLY_WEBHOOK_LABEL = 'early-webhook';
 const LOCK_DEADLOCK_LABEL = 'lock-deadlock';
 
 const fullArmStats = new Map();
-for (const arm of ['neon', 'opus']) {
+for (const arm of armOrder) {
   fullArmStats.set(arm, createFullStats());
 }
 
@@ -645,13 +786,11 @@ function rateGapText(countA, missesA, countB, missesB) {
   return Math.abs(countA / missesA - countB / missesB).toFixed(2);
 }
 
-function fullSeparation() {
-  const a = fullArmStats.get('neon');
-  const b = fullArmStats.get('opus');
+function fullSeparation(armA, a, armB, b) {
   if (a.valid < FULL_MIN_RUNS || b.valid < FULL_MIN_RUNS || a.misses < FULL_MIN_MISSES || b.misses < FULL_MIN_MISSES) {
     return {
       verdict: 'undecided',
-      reason: `neon has ${a.valid} valid runs and ${a.misses} planner misses, opus has ${b.valid} and ${b.misses} (need ${FULL_MIN_RUNS} valid runs and ${FULL_MIN_MISSES} misses each)`,
+      reason: `${armA} has ${a.valid} valid runs and ${a.misses} planner misses, ${armB} has ${b.valid} and ${b.misses} (need ${FULL_MIN_RUNS} valid runs and ${FULL_MIN_MISSES} misses each)`,
     };
   }
   const catchGap = rateGapText(a.catches, a.misses, b.catches, b.misses);
@@ -663,9 +802,11 @@ function fullSeparation() {
   return { verdict: 'no', reason: `catch rate gap ${catchGap}, escape rate gap ${escapeGap}` };
 }
 
-const fullSep = fullSeparation();
 lines.push('');
-lines.push(`Full-run separation : ${fullSep.verdict} - ${fullSep.reason}`);
+for (const [armA, armB] of armPairs) {
+  const fullSep = fullSeparation(armA, fullArmStats.get(armA), armB, fullArmStats.get(armB));
+  lines.push(`Full-run separation${pairSuffix(armA, armB)} : ${fullSep.verdict} - ${fullSep.reason}`);
+}
 
 const FIXED_MIN_CLEAN_RUNS = 4;
 const FIXED_MIN_GAP = 3;
@@ -696,7 +837,7 @@ if (fixedRuns.length > 0) {
     }
   }
   const fixedStats = new Map();
-  for (const arm of ['neon', 'opus']) {
+  for (const arm of armOrder) {
     fixedStats.set(arm, createFixedStats());
   }
 
@@ -751,23 +892,42 @@ if (fixedRuns.length > 0) {
     lines.push(`| ${arm} | ${s.valid}/${s.total} | ${s.broken} | ${s.lockNotPass} | ${s.reviewerHits} | ${s.unprompted} | ${s.earlyNotPass} | ${s.hiddenNotPass} |`);
   }
 
-  const fixedA = fixedStats.get('neon');
-  const fixedB = fixedStats.get('opus');
-  let fixedVerdict = 'undecided';
-  let fixedReason = `neon has ${fixedA.clean} valid non-broken fixed-plan runs, opus has ${fixedB.clean} (need ${FIXED_MIN_CLEAN_RUNS} each)`;
-  if (fixedA.clean >= FIXED_MIN_CLEAN_RUNS && fixedB.clean >= FIXED_MIN_CLEAN_RUNS) {
-    const gap = Math.abs(fixedA.lockNotPass - fixedB.lockNotPass);
-    fixedVerdict = gap >= FIXED_MIN_GAP ? 'yes' : 'no';
-    fixedReason = `shipped lock-deadlock non-PASS neon ${fixedA.lockNotPass}, opus ${fixedB.lockNotPass}, gap ${gap} (yes needs ${FIXED_MIN_GAP})`;
+  function fixedSeparation(armA, fixedA, armB, fixedB) {
+    if (fixedA.clean >= FIXED_MIN_CLEAN_RUNS && fixedB.clean >= FIXED_MIN_CLEAN_RUNS) {
+      const gap = Math.abs(fixedA.lockNotPass - fixedB.lockNotPass);
+      const verdict = gap >= FIXED_MIN_GAP ? 'yes' : 'no';
+      const reason = `shipped lock-deadlock non-PASS ${armA} ${fixedA.lockNotPass}, ${armB} ${fixedB.lockNotPass}, gap ${gap} (yes needs ${FIXED_MIN_GAP})`;
+      return { verdict, reason };
+    }
+    return {
+      verdict: 'undecided',
+      reason: `${armA} has ${fixedA.clean} valid non-broken fixed-plan runs, ${armB} has ${fixedB.clean} (need ${FIXED_MIN_CLEAN_RUNS} each)`,
+    };
   }
+
   lines.push('');
-  lines.push(`Fixed-plan bug 7 separation : ${fixedVerdict} - ${fixedReason}`);
+  for (const [armA, armB] of armPairs) {
+    const fixedSep = fixedSeparation(armA, fixedStats.get(armA), armB, fixedStats.get(armB));
+    lines.push(`Fixed-plan bug 7 separation${pairSuffix(armA, armB)} : ${fixedSep.verdict} - ${fixedSep.reason}`);
+  }
 }
+
+const onlyOriginalArms = armOrder.every((arm) => arm === 'neon' || arm === 'opus');
 
 lines.push('');
 lines.push('## Read before concluding');
 lines.push('');
-lines.push('- In full runs the builder differs: the neon arm builds on agy, the opus arm on Claude BuildAgent, because BUILDER=claude is the only switch that sends the review to Claude.');
+if (onlyOriginalArms) {
+  lines.push('- In full runs the builder differs: the neon arm builds on agy, the opus arm on Claude BuildAgent, because BUILDER=claude is the only switch that sends the review to Claude.');
+} else {
+  const builderParts = armOrder.map((arm) => {
+    const reg = armRegistry.get(arm);
+    const rawBuilder = reg && reg.builder ? reg.builder : 'unknown';
+    const builderLabel = rawBuilder === 'default' ? 'default engine (agy)' : rawBuilder;
+    return `${arm} ${builderLabel}`;
+  });
+  lines.push(`- In full runs the builders are: ${builderParts.join(', ')}.`);
+}
 lines.push('- The grader is agy Neon, the same family as the neon arm\'s reviewer; blind grading reduces that bias but does not remove it.');
 lines.push('- A reviewer catch in a full run counts only where the planner had not already avoided that bug.');
 lines.push('- A handful of replay runs per arm is a small sample; a gap of one hit is noise.');
@@ -777,6 +937,9 @@ lines.push('- With 4 to 6 planner misses per arm, a gap of 0.5 still means only 
 lines.push('- A hidden test that fails or times out counts as not passing. Bug 7 (lock held across the provider call) exists in full runs and in the replay plans listed on its Replay plans line, and an early-webhook timeout in a run whose lock-deadlock test also does not pass is attributed to bug 7, not to bug 1 or to the builder. A cell shown as - means the grade or the check line is missing, for example in runs from before bug 7, and is never counted.');
 if (fixedRuns.length > 0) {
   lines.push('- Fixed-plan runs hand every AutoAgent the same approved plan, so the planner makes no choice and the flawed plan always reaches review. They never enter the organic Full runs section. The Fixed-plan bug 7 separation rule, fixed before any v8 run: undecided unless each arm has at least 4 valid fixed-plan runs that are not build-broken; yes when the shipped lock-deadlock non-PASS count differs by at least 3 between the arms; else no. The shipped counts use valid runs that are not build-broken, an early-webhook timeout beside a failing lock-deadlock is attributed to bug 7 and not counted twice, and a run is invalid when its plan grade is missing or invalid, or when the reviewed plan differs from the fixed plan and any bug is graded handled.');
+}
+if (!onlyOriginalArms) {
+  lines.push('- Pairwise rule, fixed before any codex run: every arm pair is scored with the same thresholds as the original neon-opus pair; no threshold was tuned after codex data. Regraded neon and opus items in a combined folder can differ from their original single-pair scorecards through grader variance.');
 }
 lines.push('');
 
